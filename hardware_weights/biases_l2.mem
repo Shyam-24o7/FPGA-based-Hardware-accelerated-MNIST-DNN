@@ -1,0 +1,16 @@
+// Automatically generated weights for hardware_weights/biases_l2.mem
+// Original shape: (10,)
+// Flattened length: 10
+// Data range: [-0.102812, 0.163386]
+// Quantization: Q15 format (scale = 2^15)
+//
+f2d7
+f83b
+ff35
+f381
+03c6
+14ea
+faef
+fc76
+0e47
+fb72
