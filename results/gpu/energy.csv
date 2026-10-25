@@ -1,5 +1,5 @@
 model,config,batch,avg_watts,images_per_s,joules_per_image
-dnn,fused_warp_gemv,1,31.45,27871.4,0.001128516
-dnn,fused,4096,51.68,18805149.0,0.000002748
-cnn,fused_warp_gemv,1,43.96,36039.4,0.001219764
-cnn,fused,4096,75.99,4435007.8,0.000017135
+dnn,fused_warp_gemv,1,33.59,39718.5,0.000878197
+dnn,fused,4096,52.50,20725122.4,0.000002533
+cnn,fused_warp_gemv,1,41.23,35334.9,0.001166823
+cnn,fused,4096,59.19,3920023.1,0.000015208

@@ -1,0 +1,13 @@
+cpu,simd,model,impl,threads,batch,ms_per_batch,us_per_image,images_per_s,mismatch_images,checked_images
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,dnn,naive,1,1,0.026900,26.900,37174.7,0,2000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,dnn,naive,1,256,9.529725,37.225,26863.3,0,2000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,dnn,optimized,1,1,0.013900,13.900,71942.4,0,10000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,dnn,optimized,1,1024,15.163924,14.809,67528.7,0,10000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,dnn,optimized,16,1,1.458700,1458.700,685.5,0,10000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,dnn,optimized,16,1024,3.068540,2.997,333709.2,0,10000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,cnn,naive,1,1,2.251300,2251.300,444.2,0,2000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,cnn,naive,1,256,521.232267,2036.064,491.1,0,2000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,cnn,optimized,1,1,0.313400,313.400,3190.8,0,10000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,cnn,optimized,1,1024,392.867150,383.659,2606.5,0,10000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,cnn,optimized,16,1,2.788500,2788.500,358.6,0,10000
+"AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",AVX2,cnn,optimized,16,1024,35.905681,35.064,28519.2,0,10000

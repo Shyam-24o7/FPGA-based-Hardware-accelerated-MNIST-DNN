@@ -1,0 +1,17 @@
+model,config,logit_mismatch_images,accuracy
+dnn,naive,0,0.9788
+dnn,coalesced,0,0.9788
+dnn,smem_tiled,0,0.9788
+dnn,register_blocked,0,0.9788
+dnn,dp4a,0,0.9788
+dnn,dp4a_unfused,0,0.9788
+dnn,fused,0,0.9788
+dnn,fused_warp_gemv,0,0.9788
+cnn,naive,0,0.9895
+cnn,coalesced,0,0.9895
+cnn,smem_tiled,0,0.9895
+cnn,register_blocked,0,0.9895
+cnn,dp4a,0,0.9895
+cnn,dp4a_unfused,0,0.9895
+cnn,fused,0,0.9895
+cnn,fused_warp_gemv,0,0.9895
