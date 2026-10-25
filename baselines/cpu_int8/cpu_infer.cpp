@@ -274,8 +274,9 @@ static void fc_opt(Pool& pool, const int8_t* x, const Layer& L, int B, bool last
 static void conv_opt(Pool& pool, const int8_t* x, const Layer& L, int B, int8_t* y) {
     const int H = L.h, W = L.wd, C = L.cin, K = 9 * C;
     pool.run((int64_t)B * H, [&](int64_t lo, int64_t hi) {
-        thread_local std::vector<int8_t> col;
-        col.resize((size_t)W * K);
+        // One buffer per chunk of rows, not thread_local: MinGW-w64 crashes at
+        // exit when destroying thread_local objects of the pool's threads.
+        std::vector<int8_t> col((size_t)W * K);
         for (int64_t it = lo; it < hi; ++it) {
             const int b = (int)(it / H), oy = (int)(it % H);
             for (int ox = 0; ox < W; ++ox) {

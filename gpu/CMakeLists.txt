@@ -1,10 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
-project(fpga_vs_gpu_bench LANGUAGES CXX CUDA)
 
 # RTX 40-series (Ada) is sm_89. Override with -DCMAKE_CUDA_ARCHITECTURES=86 etc.
+# Must be set before project(): enabling CUDA otherwise defaults it to 52,
+# which has no __dp4a.
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 89)
 endif()
+
+project(fpga_vs_gpu_bench LANGUAGES CXX CUDA)
 
 find_package(CUDAToolkit REQUIRED)
 

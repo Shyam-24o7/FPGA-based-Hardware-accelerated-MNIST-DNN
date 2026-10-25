@@ -136,7 +136,7 @@ struct Graph {
         CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
         forward(net, cfg, B, ws, s);
         CUDA_CHECK(cudaStreamEndCapture(s, &g));
-        CUDA_CHECK(cudaGraphInstantiate(&exec, g, 0));
+        CUDA_CHECK(cudaGraphInstantiateWithFlags(&exec, g, 0));   // same call on CUDA 11.4+ and 12
         CUDA_CHECK(cudaGraphDestroy(g));
     }
     void launch(cudaStream_t s) { CUDA_CHECK(cudaGraphLaunch(exec, s)); }
