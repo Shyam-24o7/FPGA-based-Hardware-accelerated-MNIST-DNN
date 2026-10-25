@@ -59,7 +59,10 @@ module conv3x3_layer #(
     localparam int PW    = B * CW;       // all lanes' pixels
     localparam int NPAIR = P_OUT / 2;
     localparam int GW    = (G > 1) ? $clog2(G) : 1;
-    localparam int PIPE  = 8;            // issue -> requant output
+    // dot_packed latency for NT terms (8-term systolic chunks, see dot_packed)
+    localparam int DOT_LAT = 12 + (((NT + 7) / 8 > 4) ? 1 : 0);
+    // issue -> requant output: snapshot 1 + dot + bias add 1 + requant 3
+    localparam int PIPE  = DOT_LAT + 5;
     // Credits must cover the pipeline: with G = 1 a pixel issues every cycle,
     // so PIPE pixels are in flight before the first one lands in the FIFO.
     localparam int FDEP  = 2 * PIPE;
@@ -141,8 +144,8 @@ module conv3x3_layer #(
 
     // ------------------------------------------------------------------
     // Datapath
-    //   t+1 : window snapshot + weight word      t+4 : dot products
-    //   t+5 : acc = dot + bias                   t+8 : requantized int8
+    //   t+1 : window snapshot + weight word      t+1+DOT_LAT : dot products
+    //   +1  : acc = dot + bias                   +3          : requantized int8
     // ------------------------------------------------------------------
     // a_s1: lane b's 3x3xCIN patch at bits [b*NT*8 +: NT*8], term t*CIN+ci
     logic [B*NT*8-1:0]     a_s1;
@@ -173,18 +176,26 @@ module conv3x3_layer #(
         for (int s = 1; s < PIPE; s++) grp_p[s] <= grp_p[s-1];
     end
 
+    // Parameter read lines up with the dot-product output (stage t+1+DOT_LAT).
     logic [P_OUT*64-1:0] p_rd;
-    always_ff @(posedge clk) p_rd <= p_mem[grp_p[2]];
+    always_ff @(posedge clk) p_rd <= p_mem[grp_p[DOT_LAT-1]];
+
+    // Operand skew for the systolic dot products: the weight word once,
+    // shared by all image lanes; each lane's patch once, shared by all pairs.
+    logic [B*NT*8-1:0]     a_sk;
+    logic [P_OUT*NT*8-1:0] w_sk;
+    term_skew #(.ROWS(P_OUT), .NT(NT)) u_wsk (.clk(clk), .d(w_s1), .q(w_sk));
+    term_skew #(.ROWS(B),     .NT(NT)) u_ask (.clk(clk), .d(a_s1), .q(a_sk));
 
     // dot[b*P_OUT + j] : image lane b, output lane j
     logic signed [31:0] dot [B*P_OUT];
     generate
         for (genvar b = 0; b < B; b++) begin : g_img
             for (genvar u = 0; u < NPAIR; u++) begin : g_pair
-                dot_packed #(.N(NT), .PACK(PACK), .OW(32)) u_dot (
-                    .clk(clk), .a(a_s1[b*NT*8 +: NT*8]),
-                    .w0(w_s1[(2*u)   * NT * 8 +: NT * 8]),
-                    .w1(w_s1[(2*u+1) * NT * 8 +: NT * 8]),
+                dot_packed #(.N(NT), .PACK(PACK), .OW(32), .LAT(DOT_LAT)) u_dot (
+                    .clk(clk), .a(a_sk[b*NT*8 +: NT*8]),
+                    .w0(w_sk[(2*u)   * NT * 8 +: NT * 8]),
+                    .w1(w_sk[(2*u+1) * NT * 8 +: NT * 8]),
                     .s0(dot[b*P_OUT + 2*u]), .s1(dot[b*P_OUT + 2*u + 1])
                 );
             end

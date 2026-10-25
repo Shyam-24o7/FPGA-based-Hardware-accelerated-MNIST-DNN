@@ -8,13 +8,18 @@
 module tb_dot_packed;
     localparam int N = 144;          // conv2: 9 taps x 16 channels
     localparam int TRIALS = 20000;
+    localparam int LAT = 13;         // 8-term systolic chunks, 18 chunks (two-level tree)
 
     logic clk = 0;
     always #1 clk = ~clk;
 
-    logic [N*8-1:0] a, w0, w1;
+    logic [N*8-1:0] a, w0, w1, a_sk, w0_sk, w1_sk;
     logic signed [31:0] s0, s1;
-    dot_packed #(.N(N), .PACK(1)) dut (.clk(clk), .a(a), .w0(w0), .w1(w1), .s0(s0), .s1(s1));
+    term_skew #(.ROWS(1), .NT(N)) u_sa (.clk(clk), .d(a),  .q(a_sk));
+    term_skew #(.ROWS(1), .NT(N)) u_s0 (.clk(clk), .d(w0), .q(w0_sk));
+    term_skew #(.ROWS(1), .NT(N)) u_s1 (.clk(clk), .d(w1), .q(w1_sk));
+    dot_packed #(.N(N), .PACK(1), .LAT(LAT)) dut (.clk(clk), .a(a_sk), .w0(w0_sk), .w1(w1_sk),
+                                                 .s0(s0), .s1(s1));
 
     int exp0 [$], exp1 [$];
     int errors = 0, checked = 0;
@@ -49,9 +54,9 @@ module tb_dot_packed;
             drive(t < 4 ? t : 4);
             @(posedge clk);
             #0.1;
-            if (t >= 2) check();
+            if (t >= LAT - 1) check();
         end
-        repeat (2) begin @(posedge clk); #0.1; check(); end
+        repeat (LAT - 1) begin @(posedge clk); #0.1; check(); end
         $display("dot_packed N=%0d: %0d vectors, %0d errors", N, checked, errors);
         if (errors) $fatal(1, "FAILED");
         $display("PASSED");

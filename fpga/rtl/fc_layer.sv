@@ -58,8 +58,11 @@ module fc_layer #(
     localparam int KB    = K / P_IN;
     localparam int G     = N / P_OUT;
     localparam int NPAIR = P_OUT / 2;
-    localparam int FDEP  = 4;
-    localparam int LAT_A = 5;            // issue -> accumulator update
+    // dot_packed latency for P_IN terms (8-term systolic chunks, see dot_packed)
+    localparam int DOT_LAT = 12 + (((P_IN + 7) / 8 > 4) ? 1 : 0);
+    localparam int D     = 1 + DOT_LAT;  // issue -> dot product valid
+    // Result credits: groups in flight through the pipeline plus FIFO slack
+    localparam int FDEP  = 4 + (D + 3 + KB - 1) / KB;
     localparam int AW    = (KB > 1) ? $clog2(KB) : 1;
     localparam int WAW   = (G*KB > 1) ? $clog2(G*KB) : 1;
 
@@ -176,36 +179,42 @@ module fc_layer #(
 
     // ------------------------------------------------------------------
     // Datapath pipeline
-    //   t+1 : memory read            (act_rd, w_rd)
-    //   t+4 : dot products           (dot_packed, 3 cycles)
-    //   t+5 : accumulators updated   (first beat loads the bias)
+    //   t+1   : memory read            (act_rd, w_rd)
+    //   t+D   : dot products           (dot_packed, DOT_LAT cycles)
+    //   t+D+1 : accumulators updated   (first beat loads the bias)
     // ------------------------------------------------------------------
-    logic [B*P_IN*8-1:0]     act_rd;
-    logic [P_OUT*P_IN*8-1:0] w_rd;
+    logic [B*P_IN*8-1:0]     act_rd, act_sk;
+    logic [P_OUT*P_IN*8-1:0] w_rd, w_sk;
     always_ff @(posedge clk) begin
         act_rd <= act_mem[{csel, kb}];
         w_rd   <= w_mem[w_addr];
     end
 
-    logic [3:0] v_p, first_p, last_p;
-    logic [$clog2(G+1)-1:0] g_p [4];
+    // Operand skew for the systolic dot products: the weight word once,
+    // shared by all image lanes; each lane's activations once, shared by
+    // all output pairs.
+    term_skew #(.ROWS(P_OUT), .NT(P_IN)) u_wsk (.clk(clk), .d(w_rd),   .q(w_sk));
+    term_skew #(.ROWS(B),     .NT(P_IN)) u_ask (.clk(clk), .d(act_rd), .q(act_sk));
+
+    logic [D-1:0] v_p, first_p, last_p;
+    logic [$clog2(G+1)-1:0] g_p [D];
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             v_p <= '0; first_p <= '0; last_p <= '0;
         end else begin
-            v_p     <= {v_p[2:0],     issue};
-            first_p <= {first_p[2:0], issue && kb == 0};
-            last_p  <= {last_p[2:0],  issue && kb == KB - 1};
+            v_p     <= {v_p[D-2:0],     issue};
+            first_p <= {first_p[D-2:0], issue && kb == 0};
+            last_p  <= {last_p[D-2:0],  issue && kb == KB - 1};
         end
     end
     always_ff @(posedge clk) begin
         g_p[0] <= g;
-        for (int s = 1; s < 4; s++) g_p[s] <= g_p[s-1];
+        for (int s = 1; s < D; s++) g_p[s] <= g_p[s-1];
     end
 
-    // Parameter read lines up with the dot-product output (stage t+4).
+    // Parameter read lines up with the dot-product output (stage t+D).
     logic [P_OUT*64-1:0] p_rd;
-    always_ff @(posedge clk) p_rd <= p_mem[g_p[2]];
+    always_ff @(posedge clk) p_rd <= p_mem[g_p[D-2]];
 
     // dot[b*P_OUT + j] : image lane b, output lane j
     logic signed [31:0] dot [B*P_OUT];
@@ -214,12 +223,12 @@ module fc_layer #(
         for (u = 0; u < NPAIR; u++) begin : g_pair
             logic [P_IN*8-1:0] w0, w1;
             for (genvar i = 0; i < P_IN; i++) begin : g_sel
-                assign w0[i*8 +: 8] = w_rd[((2*u)   * P_IN + i)*8 +: 8];
-                assign w1[i*8 +: 8] = w_rd[((2*u+1) * P_IN + i)*8 +: 8];
+                assign w0[i*8 +: 8] = w_sk[((2*u)   * P_IN + i)*8 +: 8];
+                assign w1[i*8 +: 8] = w_sk[((2*u+1) * P_IN + i)*8 +: 8];
             end
             for (genvar b = 0; b < B; b++) begin : g_img
-                dot_packed #(.N(P_IN), .PACK(PACK), .OW(32)) u_dot (
-                    .clk(clk), .a(act_rd[b*P_IN*8 +: P_IN*8]), .w0(w0), .w1(w1),
+                dot_packed #(.N(P_IN), .PACK(PACK), .OW(32), .LAT(DOT_LAT)) u_dot (
+                    .clk(clk), .a(act_sk[b*P_IN*8 +: P_IN*8]), .w0(w0), .w1(w1),
                     .s0(dot[b*P_OUT + 2*u]), .s1(dot[b*P_OUT + 2*u + 1])
                 );
             end
@@ -230,18 +239,18 @@ module fc_layer #(
     logic               acc_done;
     logic [P_OUT*24-1:0] mq_hold;      // {sh, M} of the group being finished
     always_ff @(posedge clk) begin
-        if (v_p[3]) begin
+        if (v_p[D-1]) begin
             for (int b = 0; b < B; b++)
                 for (int j = 0; j < P_OUT; j++)
-                    acc[b*P_OUT + j] <= (first_p[3] ? $signed(p_rd[j*64 +: 32]) : acc[b*P_OUT + j])
+                    acc[b*P_OUT + j] <= (first_p[D-1] ? $signed(p_rd[j*64 +: 32]) : acc[b*P_OUT + j])
                                         + dot[b*P_OUT + j];
         end
-        if (v_p[3] && last_p[3])
+        if (v_p[D-1] && last_p[D-1])
             for (int j = 0; j < P_OUT; j++) mq_hold[j*24 +: 24] <= p_rd[j*64 + 32 +: 24];
     end
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) acc_done <= 1'b0;
-        else        acc_done <= v_p[3] && last_p[3];
+        else        acc_done <= v_p[D-1] && last_p[D-1];
     end
 
     // ------------------------------------------------------------------
