@@ -59,6 +59,8 @@ module dot_packed #(
     localparam int MY_LAT = CHUNK + 4 + TREE2;
 
     initial begin
+        if (PACK < 0 || PACK > 2)
+            $fatal(1, "dot_packed: PACK must be 0 (DSP), 1 (packed DSP) or 2 (LUT), got %0d", PACK);
         if (LAT != MY_LAT)
             $fatal(1, "dot_packed: N=%0d has latency %0d, caller expects %0d", N, MY_LAT, LAT);
     end
@@ -67,7 +69,7 @@ module dot_packed #(
 
     genvar i, c;
     generate
-        if (PACK) begin : g_pack
+        if (PACK == 1) begin : g_pack
             // Operand registers and one 27x18 multiply per term (one DSP48E2 each).
             logic signed [26:0] pk  [NP];
             logic signed [17:0] act [NP];
