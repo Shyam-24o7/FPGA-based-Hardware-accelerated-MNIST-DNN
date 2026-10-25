@@ -19,6 +19,11 @@
 // positions cost one cycle and no MACs. Throughput is one output pixel
 // every G cycles.
 //
+// Image lanes (B): B images are convolved in lockstep. Line buffers and the
+// window hold B pixels side by side (lane b in bits [b*CIN*8 +: CIN*8]), the
+// weight word and the lane parameters are read once and shared, and each
+// lane has its own dot products, requantizers and output collector.
+//
 // Memory files (model/export.py):
 //   WFILE : G words of P_OUT*9*CIN bytes, lane j term t*CIN+ci at byte
 //           j*9*CIN + t*CIN + ci = W[g*P_OUT+j][ky][kx][ci], t = ky*3+kx
@@ -32,6 +37,7 @@ module conv3x3_layer #(
     parameter int    CIN   = 1,
     parameter int    COUT  = 16,
     parameter int    P_OUT = 8,
+    parameter int    B     = 1,      // image lanes in lockstep
     parameter int    PACK  = 1,
     parameter string WFILE = "",
     parameter string PFILE = ""
@@ -40,16 +46,17 @@ module conv3x3_layer #(
     input  logic                 rst_n,
     input  logic                 s_valid,
     output logic                 s_ready,
-    input  logic [CIN*8-1:0]     s_data,
+    input  logic [B*CIN*8-1:0]   s_data,
     output logic                 m_valid,
     input  logic                 m_ready,
-    output logic [COUT*8-1:0]    m_data,
+    output logic [B*COUT*8-1:0]  m_data,
     output logic                 busy,
     output logic                 mac_active
 );
     localparam int G     = COUT / P_OUT;
     localparam int NT    = 9 * CIN;
-    localparam int PW    = CIN * 8;
+    localparam int CW    = CIN * 8;      // one lane's pixel
+    localparam int PW    = B * CW;       // all lanes' pixels
     localparam int NPAIR = P_OUT / 2;
     localparam int GW    = (G > 1) ? $clog2(G) : 1;
     localparam int PIPE  = 8;            // issue -> requant output
@@ -137,13 +144,15 @@ module conv3x3_layer #(
     //   t+1 : window snapshot + weight word      t+4 : dot products
     //   t+5 : acc = dot + bias                   t+8 : requantized int8
     // ------------------------------------------------------------------
-    logic [NT*8-1:0]       a_s1;
+    // a_s1: lane b's 3x3xCIN patch at bits [b*NT*8 +: NT*8], term t*CIN+ci
+    logic [B*NT*8-1:0]     a_s1;
     logic [P_OUT*NT*8-1:0] w_s1;
     always_ff @(posedge clk) begin
         if (issue) begin
-            for (int ky = 0; ky < 3; ky++)
-                for (int kx = 0; kx < 3; kx++)
-                    a_s1[(ky*3 + kx)*PW +: PW] <= win[ky][kx];
+            for (int b = 0; b < B; b++)
+                for (int ky = 0; ky < 3; ky++)
+                    for (int kx = 0; kx < 3; kx++)
+                        a_s1[b*NT*8 + (ky*3 + kx)*CW +: CW] <= win[ky][kx][b*CW +: CW];
         end
         w_s1 <= w_mem[g_issue[GW-1:0]];
     end
@@ -167,34 +176,39 @@ module conv3x3_layer #(
     logic [P_OUT*64-1:0] p_rd;
     always_ff @(posedge clk) p_rd <= p_mem[grp_p[2]];
 
-    logic signed [31:0] dot [P_OUT];
+    // dot[b*P_OUT + j] : image lane b, output lane j
+    logic signed [31:0] dot [B*P_OUT];
     generate
-        for (genvar u = 0; u < NPAIR; u++) begin : g_pair
-            dot_packed #(.N(NT), .PACK(PACK), .OW(32)) u_dot (
-                .clk(clk), .a(a_s1),
-                .w0(w_s1[(2*u)   * NT * 8 +: NT * 8]),
-                .w1(w_s1[(2*u+1) * NT * 8 +: NT * 8]),
-                .s0(dot[2*u]), .s1(dot[2*u+1])
-            );
+        for (genvar b = 0; b < B; b++) begin : g_img
+            for (genvar u = 0; u < NPAIR; u++) begin : g_pair
+                dot_packed #(.N(NT), .PACK(PACK), .OW(32)) u_dot (
+                    .clk(clk), .a(a_s1[b*NT*8 +: NT*8]),
+                    .w0(w_s1[(2*u)   * NT * 8 +: NT * 8]),
+                    .w1(w_s1[(2*u+1) * NT * 8 +: NT * 8]),
+                    .s0(dot[b*P_OUT + 2*u]), .s1(dot[b*P_OUT + 2*u + 1])
+                );
+            end
         end
     endgenerate
 
-    logic signed [31:0] acc_s [P_OUT];
+    logic signed [31:0] acc_s [B*P_OUT];
     logic [P_OUT*24-1:0] mq_s;
     always_ff @(posedge clk) begin
         for (int j = 0; j < P_OUT; j++) begin
-            acc_s[j]          <= dot[j] + $signed(p_rd[j*64 +: 32]);
-            mq_s[j*24 +: 24]  <= p_rd[j*64 + 32 +: 24];
+            for (int b = 0; b < B; b++)
+                acc_s[b*P_OUT + j] <= dot[b*P_OUT + j] + $signed(p_rd[j*64 +: 32]);
+            mq_s[j*24 +: 24] <= p_rd[j*64 + 32 +: 24];
         end
     end
 
-    logic [P_OUT*8-1:0] q;
+    logic [B*P_OUT*8-1:0] q;
     generate
-        for (genvar j = 0; j < P_OUT; j++) begin : g_rq
+        for (genvar i = 0; i < B*P_OUT; i++) begin : g_rq
+            localparam int J = i % P_OUT;
             requant u_rq (
-                .clk(clk), .acc(acc_s[j]),
-                .m(mq_s[j*24 +: 16]), .sh(mq_s[j*24 + 16 +: 8]),
-                .y(q[j*8 +: 8])
+                .clk(clk), .acc(acc_s[i]),
+                .m(mq_s[J*24 +: 16]), .sh(mq_s[J*24 + 16 +: 8]),
+                .y(q[i*8 +: 8])
             );
         end
     endgenerate
@@ -202,17 +216,18 @@ module conv3x3_layer #(
     // ------------------------------------------------------------------
     // Collector: assemble the G groups of one pixel, then push
     // ------------------------------------------------------------------
-    logic [COUT*8-1:0] vec, vec_n;
+    logic [B*COUT*8-1:0] vec, vec_n;
     always_comb begin
         vec_n = vec;
-        vec_n[grp_p[PIPE-1]*P_OUT*8 +: P_OUT*8] = q;
+        for (int b = 0; b < B; b++)
+            vec_n[b*COUT*8 + grp_p[PIPE-1]*P_OUT*8 +: P_OUT*8] = q[b*P_OUT*8 +: P_OUT*8];
     end
     always_ff @(posedge clk) if (v_p[PIPE-1]) vec <= vec_n;
 
     assign push = v_p[PIPE-1] && lg_p[PIPE-1];
 
     logic fifo_empty;
-    sync_fifo #(.WIDTH(COUT*8), .DEPTH(FDEP)) u_out (
+    sync_fifo #(.WIDTH(B*COUT*8), .DEPTH(FDEP)) u_out (
         .clk(clk), .rst_n(rst_n),
         .wr_en(push), .wr_data(vec_n),
         .rd_en(m_valid && m_ready), .rd_data(m_data),

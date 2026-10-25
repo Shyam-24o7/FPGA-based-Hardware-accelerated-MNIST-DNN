@@ -3,9 +3,10 @@
 //
 //   S_IDLE --start--> S_RUN --all results returned--> S_DONE --start--> S_RUN
 //
-// In S_RUN it admits exactly num_images * BEATS input beats, counts returned
-// results and keeps hardware counters, the FPGA's equivalent of an Nsight
-// profile:
+// In S_RUN it admits exactly num_images / B * BEATS input beats (each beat
+// carries B images in lockstep; num_images must be a multiple of B), counts
+// returned results (B per result beat) and keeps hardware counters, the
+// FPGA's equivalent of an Nsight profile:
 //   cyc_total         cycles from start to the last result
 //   cyc_first         cycles from start to the first result (latency)
 //   layer_busy_cnt[l] cycles layer l had work in flight
@@ -16,7 +17,8 @@
 
 module accel_ctrl #(
     parameter int NL    = 3,     // layers with counters
-    parameter int BEATS = 98     // input beats per image
+    parameter int BEATS = 98,    // input beats per image group
+    parameter int B     = 1      // images per beat (image lanes)
 )(
     input  logic             clk,
     input  logic             rst_n,
@@ -69,7 +71,7 @@ module accel_ctrl #(
                 S_IDLE, S_DONE: if (start && num_images != 0) begin
                     state          <= S_RUN;
                     beats_in       <= '0;
-                    beats_total    <= num_images * BEATS;
+                    beats_total    <= (num_images / B) * BEATS;
                     results        <= '0;
                     first_seen     <= 1'b0;
                     cyc_total      <= '0;
@@ -87,8 +89,8 @@ module accel_ctrl #(
                     end
                     if (result_fire) begin
                         first_seen <= 1'b1;
-                        results    <= results + 1'b1;
-                        if (results + 1'b1 == num_images) state <= S_DONE;
+                        results    <= results + 16'(B);
+                        if (results + 16'(B) == num_images) state <= S_DONE;
                     end
                 end
                 default: state <= S_IDLE;

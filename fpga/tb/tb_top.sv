@@ -5,6 +5,8 @@
 // class with fpga/mem/{model}_expected.mem, and prints the hardware
 // performance counters. Define CNN to test cnn_top, otherwise dnn_top.
 // Define STALL for random input gaps and result back-pressure.
+// Define B (image lanes, default 1): images g*B .. g*B+B-1 travel together,
+// lane b of every input beat carries image g*B+b. N_IMG must be a multiple of B.
 // =============================================================================
 `timescale 1ns/1ps
 
@@ -19,29 +21,33 @@ module tb_top;
 `ifndef N_IMG
     `define N_IMG 32
 `endif
+`ifndef B
+    `define B 1
+`endif
     localparam int N_IMG = `N_IMG;
-    localparam int BEATS = 98;
+    localparam int B     = `B;
+    localparam int BEATS = 98;       // input beats per group of B images
 
     logic clk = 0, rst_n = 0;
     always #2.5 clk = ~clk;   // 200 MHz
 
-    logic          start = 0;
-    logic          running, done;
-    logic          s_valid = 0, s_ready;
-    logic [63:0]   s_data = '0;
-    logic          r_valid, r_ready;
-    logic [3:0]    r_class;
-    logic [319:0]  r_logits;
-    logic [31:0]   cyc_total, cyc_first;
+    logic             start = 0;
+    logic             running, done;
+    logic             s_valid = 0, s_ready;
+    logic [B*64-1:0]  s_data = '0;
+    logic             r_valid, r_ready;
+    logic [B*4-1:0]   r_class;
+    logic [B*320-1:0] r_logits;
+    logic [31:0]      cyc_total, cyc_first;
     logic [NL*32-1:0] busy_cnt, mac_cnt;
 
 `ifndef PACK
     `define PACK 1
 `endif
 `ifdef CNN
-    cnn_top #(.PACK(`PACK)) dut (
+    cnn_top #(.PACK(`PACK), .B(B)) dut (
 `else
-    dnn_top #(.PACK(`PACK)) dut (
+    dnn_top #(.PACK(`PACK), .B(B)) dut (
 `endif
         .clk(clk), .rst_n(rst_n), .start(start), .num_images(16'(N_IMG)),
         .running(running), .done(done),
@@ -73,37 +79,48 @@ module tb_top;
     assign r_ready = 1'b1;
 `endif
 
-    // Driver
+    // Driver: group beat k carries beat k % BEATS of images (k / BEATS)*B + b
+    function automatic logic [B*64-1:0] group_beat(input int k);
+        for (int b = 0; b < B; b++)
+            group_beat[b*64 +: 64] = img_mem[((k / BEATS) * B + b) * BEATS + k % BEATS];
+    endfunction
+
     int beat = 0;
     always_ff @(posedge clk) begin
         if (running) begin
             if (s_valid && s_ready) beat <= beat + 1;
 `ifdef STALL
             if (!s_valid || s_ready) begin
-                s_valid <= (beat + (s_valid && s_ready) < N_IMG*BEATS) && coin();
-                s_data  <= img_mem[beat + (s_valid && s_ready)];
+                s_valid <= (beat + (s_valid && s_ready) < N_IMG/B*BEATS) && coin();
+                s_data  <= group_beat(beat + (s_valid && s_ready));
             end
 `else
-            s_valid <= (beat + (s_valid && s_ready) < N_IMG*BEATS);
-            s_data  <= img_mem[beat + (s_valid && s_ready)];
+            s_valid <= (beat + (s_valid && s_ready) < N_IMG/B*BEATS);
+            s_data  <= group_beat(beat + (s_valid && s_ready));
 `endif
         end
     end
 
-    // Checker
-    int n_res = 0, n_err = 0, n_correct_class = 0;
+    // Checker: result beat n holds images n*B .. n*B+B-1
+    int n_res = 0, n_err = 0;
     always_ff @(posedge clk) begin
         if (r_valid && r_ready) begin
-            automatic bit ok = (r_class == exp_mem[n_res*11][3:0]);
-            for (int i = 0; i < 10; i++)
-                if (r_logits[i*32 +: 32] !== exp_mem[n_res*11 + 1 + i]) ok = 0;
-            if (!ok) begin
-                n_err <= n_err + 1;
-                $display("MISMATCH image %0d: class %0d (exp %0d)", n_res, r_class, exp_mem[n_res*11][3:0]);
+            automatic int errs = 0;
+            for (int b = 0; b < B; b++) begin
+                automatic int  img = n_res * B + b;
+                automatic bit  ok  = (r_class[b*4 +: 4] == exp_mem[img*11][3:0]);
                 for (int i = 0; i < 10; i++)
-                    $display("  logit[%0d] = %0d exp %0d", i, $signed(r_logits[i*32 +: 32]),
-                             $signed(exp_mem[n_res*11 + 1 + i]));
+                    if (r_logits[(b*10 + i)*32 +: 32] !== exp_mem[img*11 + 1 + i]) ok = 0;
+                if (!ok) begin
+                    errs++;
+                    $display("MISMATCH image %0d: class %0d (exp %0d)", img, r_class[b*4 +: 4],
+                             exp_mem[img*11][3:0]);
+                    for (int i = 0; i < 10; i++)
+                        $display("  logit[%0d] = %0d exp %0d", i, $signed(r_logits[(b*10 + i)*32 +: 32]),
+                                 $signed(exp_mem[img*11 + 1 + i]));
+                end
             end
+            n_err <= n_err + errs;
             n_res <= n_res + 1;
         end
     end
@@ -112,7 +129,7 @@ module tb_top;
     int cyc = 0;
     always_ff @(posedge clk) begin
         cyc <= cyc + 1;
-        if (cyc > N_IMG * 20000 + 100000) $fatal(1, "TIMEOUT after %0d results", n_res);
+        if (cyc > N_IMG * 20000 + 100000) $fatal(1, "TIMEOUT after %0d result beats", n_res);
     end
 
     initial begin
@@ -125,7 +142,7 @@ module tb_top;
         wait (done);
         @(posedge clk);
         $display("------------------------------------------------------------");
-        $display("%s_top: %0d images, %0d mismatches (bit-exact vs golden.py)", MODEL, N_IMG, n_err);
+        $display("%s_top B=%0d: %0d images, %0d mismatches (bit-exact vs golden.py)", MODEL, B, N_IMG, n_err);
         $display("cycles total        : %0d", cyc_total);
         $display("latency (1st image) : %0d cycles = %0.2f us @ 200 MHz", cyc_first, cyc_first / 200.0);
         $display("throughput          : %0.1f cycles/image = %0.0f images/s @ 200 MHz",

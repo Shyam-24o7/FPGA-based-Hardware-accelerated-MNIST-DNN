@@ -19,6 +19,12 @@
 // through a small FIFO; a credit counter stalls issue only if the
 // downstream consumer stops accepting.
 //
+// Image lanes (B): B images are processed in lockstep. Each weight word is
+// read once and used by all B images (the hardware version of batching:
+// weights are the expensive operand, so they are shared, and only the
+// activations, dot products, accumulators and requantizers are replicated).
+// Stream beats carry lane b in bits [b*W +: W]; the control path is shared.
+//
 // Memory files (written by model/export.py):
 //   WFILE : G*KB words of P_OUT*P_IN bytes, word[g*KB+kb], lane j at byte
 //           j*P_IN+i = W[g*P_OUT+j][kb*P_IN+i]
@@ -31,6 +37,7 @@ module fc_layer #(
     parameter int    N      = 256,
     parameter int    P_IN   = 8,
     parameter int    P_OUT  = 16,
+    parameter int    B      = 1,     // image lanes in lockstep
     parameter int    LAST   = 0,     // 1: emit raw int32 logits, no requant
     parameter int    PACK   = 1,
     parameter string WFILE  = "",
@@ -41,10 +48,10 @@ module fc_layer #(
     input  logic                     rst_n,
     input  logic                     s_valid,
     output logic                     s_ready,
-    input  logic [P_IN*8-1:0]        s_data,
+    input  logic [B*P_IN*8-1:0]      s_data,
     output logic                     m_valid,
     input  logic                     m_ready,
-    output logic [P_OUT*OUT_W-1:0]   m_data,
+    output logic [B*P_OUT*OUT_W-1:0] m_data,
     output logic                     busy,        // perf: layer has work
     output logic                     mac_active   // perf: MAC array issued
 );
@@ -64,7 +71,7 @@ module fc_layer #(
     // ------------------------------------------------------------------
     // Memories
     // ------------------------------------------------------------------
-    logic [P_IN*8-1:0]       act_mem [2*(1<<AW)];  // {bank, index}
+    logic [B*P_IN*8-1:0]     act_mem [2*(1<<AW)];  // {bank, index}
     logic [P_OUT*P_IN*8-1:0] w_mem   [G*KB];
     logic [P_OUT*64-1:0]     p_mem   [G];
     initial begin
@@ -173,7 +180,7 @@ module fc_layer #(
     //   t+4 : dot products           (dot_packed, 3 cycles)
     //   t+5 : accumulators updated   (first beat loads the bias)
     // ------------------------------------------------------------------
-    logic [P_IN*8-1:0]       act_rd;
+    logic [B*P_IN*8-1:0]     act_rd;
     logic [P_OUT*P_IN*8-1:0] w_rd;
     always_ff @(posedge clk) begin
         act_rd <= act_mem[{csel, kb}];
@@ -200,7 +207,8 @@ module fc_layer #(
     logic [P_OUT*64-1:0] p_rd;
     always_ff @(posedge clk) p_rd <= p_mem[g_p[2]];
 
-    logic signed [31:0] dot [P_OUT];
+    // dot[b*P_OUT + j] : image lane b, output lane j
+    logic signed [31:0] dot [B*P_OUT];
     genvar u;
     generate
         for (u = 0; u < NPAIR; u++) begin : g_pair
@@ -209,20 +217,24 @@ module fc_layer #(
                 assign w0[i*8 +: 8] = w_rd[((2*u)   * P_IN + i)*8 +: 8];
                 assign w1[i*8 +: 8] = w_rd[((2*u+1) * P_IN + i)*8 +: 8];
             end
-            dot_packed #(.N(P_IN), .PACK(PACK), .OW(32)) u_dot (
-                .clk(clk), .a(act_rd), .w0(w0), .w1(w1),
-                .s0(dot[2*u]), .s1(dot[2*u+1])
-            );
+            for (genvar b = 0; b < B; b++) begin : g_img
+                dot_packed #(.N(P_IN), .PACK(PACK), .OW(32)) u_dot (
+                    .clk(clk), .a(act_rd[b*P_IN*8 +: P_IN*8]), .w0(w0), .w1(w1),
+                    .s0(dot[b*P_OUT + 2*u]), .s1(dot[b*P_OUT + 2*u + 1])
+                );
+            end
         end
     endgenerate
 
-    logic signed [31:0] acc [P_OUT];
+    logic signed [31:0] acc [B*P_OUT];
     logic               acc_done;
     logic [P_OUT*24-1:0] mq_hold;      // {sh, M} of the group being finished
     always_ff @(posedge clk) begin
         if (v_p[3]) begin
-            for (int j = 0; j < P_OUT; j++)
-                acc[j] <= (first_p[3] ? $signed(p_rd[j*64 +: 32]) : acc[j]) + dot[j];
+            for (int b = 0; b < B; b++)
+                for (int j = 0; j < P_OUT; j++)
+                    acc[b*P_OUT + j] <= (first_p[3] ? $signed(p_rd[j*64 +: 32]) : acc[b*P_OUT + j])
+                                        + dot[b*P_OUT + j];
         end
         if (v_p[3] && last_p[3])
             for (int j = 0; j < P_OUT; j++) mq_hold[j*24 +: 24] <= p_rd[j*64 + 32 +: 24];
@@ -235,19 +247,20 @@ module fc_layer #(
     // ------------------------------------------------------------------
     // Epilogue: requantize (hidden layers) and push one beat per group
     // ------------------------------------------------------------------
-    logic [P_OUT*OUT_W-1:0] res;
-    logic                   res_v;
+    logic [B*P_OUT*OUT_W-1:0] res;
+    logic                     res_v;
     generate
         if (LAST) begin : g_raw
-            always_comb for (int j = 0; j < P_OUT; j++) res[j*32 +: 32] = acc[j];
+            always_comb for (int i = 0; i < B*P_OUT; i++) res[i*32 +: 32] = acc[i];
             assign res_v = acc_done;
         end else begin : g_rq
             logic [2:0] rq_v;
-            for (genvar j = 0; j < P_OUT; j++) begin : g_lane
+            for (genvar i = 0; i < B*P_OUT; i++) begin : g_lane
+                localparam int J = i % P_OUT;
                 requant u_rq (
-                    .clk(clk), .acc(acc[j]),
-                    .m(mq_hold[j*24 +: 16]), .sh(mq_hold[j*24 + 16 +: 8]),
-                    .y(res[j*8 +: 8])
+                    .clk(clk), .acc(acc[i]),
+                    .m(mq_hold[J*24 +: 16]), .sh(mq_hold[J*24 + 16 +: 8]),
+                    .y(res[i*8 +: 8])
                 );
             end
             always_ff @(posedge clk or negedge rst_n) begin
@@ -261,7 +274,7 @@ module fc_layer #(
     assign grp_push = res_v;
 
     logic fifo_empty;
-    sync_fifo #(.WIDTH(P_OUT*OUT_W), .DEPTH(FDEP)) u_out (
+    sync_fifo #(.WIDTH(B*P_OUT*OUT_W), .DEPTH(FDEP)) u_out (
         .clk(clk), .rst_n(rst_n),
         .wr_en(res_v), .wr_data(res),
         .rd_en(m_valid && m_ready), .rd_data(m_data),
