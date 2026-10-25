@@ -5,12 +5,20 @@
 //
 // Every layer owns its weights in on-chip memory and its own FSM, so three
 // images can be in flight at once (one per layer). Parallelism per layer
-// matches model/hw_config.json.
+// is set by the P*_IN / P*_OUT parameters below.
 // =============================================================================
 `timescale 1ns/1ps
 
 module dnn_top #(
     parameter int    PACK    = 1,
+    // Parallelism, must match model/hw_config.json (export.py lays out the
+    // weight memories for these values). Latency-optimised design point:
+    // fc1 512 MACs/cycle, fc2 256, fc3 160.
+    parameter int    P1_IN   = 16,
+    parameter int    P1_OUT  = 32,
+    parameter int    P2_IN   = 16,
+    parameter int    P2_OUT  = 16,
+    parameter int    P3_IN   = 16,
     parameter string FC1_W   = "mem/dnn_fc1_w.mem",
     parameter string FC1_P   = "mem/dnn_fc1_p.mem",
     parameter string FC2_W   = "mem/dnn_fc2_w.mem",
@@ -49,44 +57,52 @@ module dnn_top #(
         assign in_q[i*8 +: 8] = {1'b0, s_data[i*8 + 1 +: 7]};
     end
 
-    // fc1 : 784 -> 256, P_IN 8, P_OUT 16
-    logic         f1_v, f1_r;
-    logic [127:0] f1_d;
-    fc_layer #(.K(784), .N(256), .P_IN(8), .P_OUT(16), .PACK(PACK),
-               .WFILE(FC1_W), .PFILE(FC1_P)) u_fc1 (
+    // Input beat (8 pixels) -> fc1 input width
+    logic                 x_v, x_r;
+    logic [P1_IN*8-1:0]   x_d;
+    stream_gearbox #(.IN_N(8), .OUT_N(P1_IN)) u_gb0 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(in_v), .s_ready(in_r), .s_data(in_q),
+        .m_valid(x_v), .m_ready(x_r), .m_data(x_d));
+
+    // fc1 : 784 -> 256
+    logic                 f1_v, f1_r;
+    logic [P1_OUT*8-1:0]  f1_d;
+    fc_layer #(.K(784), .N(256), .P_IN(P1_IN), .P_OUT(P1_OUT), .PACK(PACK),
+               .WFILE(FC1_W), .PFILE(FC1_P)) u_fc1 (
+        .clk(clk), .rst_n(rst_n),
+        .s_valid(x_v), .s_ready(x_r), .s_data(x_d),
         .m_valid(f1_v), .m_ready(f1_r), .m_data(f1_d),
         .busy(busy[0]), .mac_active(mac[0]));
 
-    logic        g1_v, g1_r;
-    logic [63:0] g1_d;
-    stream_gearbox #(.IN_N(16), .OUT_N(8)) u_gb1 (
+    logic                 g1_v, g1_r;
+    logic [P2_IN*8-1:0]   g1_d;
+    stream_gearbox #(.IN_N(P1_OUT), .OUT_N(P2_IN)) u_gb1 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(f1_v), .s_ready(f1_r), .s_data(f1_d),
         .m_valid(g1_v), .m_ready(g1_r), .m_data(g1_d));
 
-    // fc2 : 256 -> 128, P_IN 8, P_OUT 16
-    logic         f2_v, f2_r;
-    logic [127:0] f2_d;
-    fc_layer #(.K(256), .N(128), .P_IN(8), .P_OUT(16), .PACK(PACK),
+    // fc2 : 256 -> 128
+    logic                 f2_v, f2_r;
+    logic [P2_OUT*8-1:0]  f2_d;
+    fc_layer #(.K(256), .N(128), .P_IN(P2_IN), .P_OUT(P2_OUT), .PACK(PACK),
                .WFILE(FC2_W), .PFILE(FC2_P)) u_fc2 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g1_v), .s_ready(g1_r), .s_data(g1_d),
         .m_valid(f2_v), .m_ready(f2_r), .m_data(f2_d),
         .busy(busy[1]), .mac_active(mac[1]));
 
-    logic        g2_v, g2_r;
-    logic [63:0] g2_d;
-    stream_gearbox #(.IN_N(16), .OUT_N(8)) u_gb2 (
+    logic                 g2_v, g2_r;
+    logic [P3_IN*8-1:0]   g2_d;
+    stream_gearbox #(.IN_N(P2_OUT), .OUT_N(P3_IN)) u_gb2 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(f2_v), .s_ready(f2_r), .s_data(f2_d),
         .m_valid(g2_v), .m_ready(g2_r), .m_data(g2_d));
 
-    // fc3 : 128 -> 10, P_IN 8, P_OUT 10, raw logits
+    // fc3 : 128 -> 10, raw logits
     logic         f3_v, f3_r;
     logic [319:0] f3_d;
-    fc_layer #(.K(128), .N(10), .P_IN(8), .P_OUT(10), .LAST(1), .PACK(PACK),
+    fc_layer #(.K(128), .N(10), .P_IN(P3_IN), .P_OUT(10), .LAST(1), .PACK(PACK),
                .WFILE(FC3_W), .PFILE(FC3_P)) u_fc3 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g2_v), .s_ready(g2_r), .s_data(g2_d),

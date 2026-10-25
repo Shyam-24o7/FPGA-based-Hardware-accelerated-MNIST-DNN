@@ -13,6 +13,10 @@
 
 module cnn_top #(
     parameter int    PACK    = 1,
+    // Output-channel parallelism per conv, must match model/hw_config.json.
+    // conv1: all 16 channels per cycle (1 cycle per pixel); conv2: 8 of 32.
+    parameter int    C1_POUT = 16,
+    parameter int    C2_POUT = 8,
     parameter string CONV1_W = "mem/cnn_conv1_w.mem",
     parameter string CONV1_P = "mem/cnn_conv1_p.mem",
     parameter string CONV2_W = "mem/cnn_conv2_w.mem",
@@ -59,7 +63,7 @@ module cnn_top #(
     // conv1 : 28x28x1 -> 28x28x16, then pool -> 14x14x16
     logic         c1_v, c1_r;
     logic [127:0] c1_d;
-    conv3x3_layer #(.H(28), .W(28), .CIN(1), .COUT(16), .P_OUT(8), .PACK(PACK),
+    conv3x3_layer #(.H(28), .W(28), .CIN(1), .COUT(16), .P_OUT(C1_POUT), .PACK(PACK),
                     .WFILE(CONV1_W), .PFILE(CONV1_P)) u_conv1 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(px_v), .s_ready(px_r), .s_data(px_d),
@@ -83,7 +87,7 @@ module cnn_top #(
     // conv2 : 14x14x16 -> 14x14x32, then pool -> 7x7x32
     logic         c2_v, c2_r;
     logic [255:0] c2_d;
-    conv3x3_layer #(.H(14), .W(14), .CIN(16), .COUT(32), .P_OUT(4), .PACK(PACK),
+    conv3x3_layer #(.H(14), .W(14), .CIN(16), .COUT(32), .P_OUT(C2_POUT), .PACK(PACK),
                     .WFILE(CONV2_W), .PFILE(CONV2_P)) u_conv2 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(b1_v), .s_ready(b1_r), .s_data(b1_d),

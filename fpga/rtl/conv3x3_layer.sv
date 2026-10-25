@@ -51,9 +51,11 @@ module conv3x3_layer #(
     localparam int NT    = 9 * CIN;
     localparam int PW    = CIN * 8;
     localparam int NPAIR = P_OUT / 2;
-    localparam int FDEP  = 8;
     localparam int GW    = (G > 1) ? $clog2(G) : 1;
     localparam int PIPE  = 8;            // issue -> requant output
+    // Credits must cover the pipeline: with G = 1 a pixel issues every cycle,
+    // so PIPE pixels are in flight before the first one lands in the FIFO.
+    localparam int FDEP  = 2 * PIPE;
 
     initial begin
         if (COUT % P_OUT != 0 || P_OUT % 2 != 0)

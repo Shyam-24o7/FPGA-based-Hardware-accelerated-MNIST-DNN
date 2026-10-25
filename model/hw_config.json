@@ -2,15 +2,15 @@
   "_comment": "Single source of truth for model shapes and FPGA parallelism. export.py writes RTL memories laid out for these values and checks them against the RTL top-level parameters.",
   "dnn": {
     "layers": [
-      {"name": "fc1", "type": "fc", "in": 784, "out": 256, "p_in": 8,  "p_out": 16, "relu": true},
-      {"name": "fc2", "type": "fc", "in": 256, "out": 128, "p_in": 8,  "p_out": 16, "relu": true},
-      {"name": "fc3", "type": "fc", "in": 128, "out": 10,  "p_in": 8,  "p_out": 10, "relu": false}
+      {"name": "fc1", "type": "fc", "in": 784, "out": 256, "p_in": 16, "p_out": 32, "relu": true},
+      {"name": "fc2", "type": "fc", "in": 256, "out": 128, "p_in": 16, "p_out": 16, "relu": true},
+      {"name": "fc3", "type": "fc", "in": 128, "out": 10,  "p_in": 16, "p_out": 10, "relu": false}
     ]
   },
   "cnn": {
     "layers": [
-      {"name": "conv1", "type": "conv3x3", "h": 28, "w": 28, "cin": 1,  "cout": 16, "p_out": 8, "relu": true, "pool": true},
-      {"name": "conv2", "type": "conv3x3", "h": 14, "w": 14, "cin": 16, "cout": 32, "p_out": 4, "relu": true, "pool": true},
+      {"name": "conv1", "type": "conv3x3", "h": 28, "w": 28, "cin": 1,  "cout": 16, "p_out": 16, "relu": true, "pool": true},
+      {"name": "conv2", "type": "conv3x3", "h": 14, "w": 14, "cin": 16, "cout": 32, "p_out": 8, "relu": true, "pool": true},
       {"name": "fc1",   "type": "fc", "in": 1568, "out": 64, "p_in": 16, "p_out": 16, "relu": true},
       {"name": "fc2",   "type": "fc", "in": 64,   "out": 10, "p_in": 16, "p_out": 10, "relu": false}
     ]

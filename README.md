@@ -14,12 +14,23 @@ The same two INT8-quantized MNIST networks, a **DNN** (multilayer perceptron) an
 Both sides compute **bit-identical integers**: every logit produced by the RTL and by
 every CUDA kernel must equal the Python reference model (`model/golden.py`).
 
+"Acceleration" is measured against **baselines** running the same networks:
+* a naive single-thread C++ INT8 implementation;
+* an optimized C++ INT8 implementation (SIMD + threads; it runs on the laptop CPU and on
+  the KV260's own ARM cores);
+* FP32 PyTorch on CPU and GPU;
+* naive CUDA kernels.
+
+`results/compare.py` turns all measurements into latency and throughput speedup tables.
+
 > Status (Oct 2026)
 > * Models trained and quantized: **done**.
 > * FPGA RTL: **done, bit-exact in simulation** (Verilator; 32 test images per network,
 >   with and without random stalls and back-pressure).
 > * CUDA: **written, not yet built or run**. It is to be built and run on the RTX 4060
 >   laptop, and its results will be filled into the tables below.
+> * CPU INT8 baseline: **done, bit-exact on all 10 000 images** (AVX2 path verified).
+>   The laptop and KV260-ARM runs are still to be done.
 > * Vivado synthesis, timing and power, and the KV260 board run: **pending** (see
 >   [Roadmap](#roadmap)).
 >
@@ -35,6 +46,7 @@ every CUDA kernel must equal the Python reference model (`model/golden.py`).
 3. [Models and the shared INT8 arithmetic](#3-models-and-the-shared-int8-arithmetic)
 4. [FPGA accelerator](#4-fpga-accelerator-in-detail)
 5. [CUDA implementation](#5-cuda-implementation-in-detail)
+   5.6 [Baselines: CPU and PyTorch](#56-baselines-cpu-and-pytorch)
 6. [FPGA ↔ GPU concept map](#6-fpga--gpu-concept-map)
 7. [Comparative study methodology](#7-comparative-study-methodology)
 8. [How to reproduce](#8-how-to-reproduce)
@@ -57,18 +69,49 @@ The INT8 size includes the INT32 biases and the per-channel multipliers. Source:
 
 ### FPGA (cycle-accurate RTL simulation, 200 MHz assumed)
 
-| Network | Latency (1 image) | Throughput | Bottleneck layer utilization | Bit-exact |
+| Network | Latency (1 image) | Throughput | Bottleneck utilization | Bit-exact |
 |---|---|---|---|---|
-| DNN | 1 971 cycles = **9.9 µs** | 1 582 cycles/img = **126 k img/s** | fc1: 99.1 % | 32/32 |
-| CNN | 2 294 cycles = **11.5 µs** | 1 703 cycles/img = **117 k img/s** | conv1 and conv2: 92.1 % | 32/32 |
+| DNN | 658 cycles = **3.29 µs** | 401 cycles/img = **498 k img/s** | fc1: 97.7 % | 32/32 |
+| CNN | 1 422 cycles = **7.11 µs** | 916 cycles/img = **218 k img/s** | conv1: 98 % of its 900-cycle bound | 32/32 |
 
-Raw logs: `results/fpga/`.
+This is design point **v2**, after the parallelism and pipelining exploration in
+[§4.9](#49-design-space-exploration-parallelism-and-pipelining). The first design point
+(v1) reached 9.9 µs / 126 k img/s (DNN) and 11.5 µs / 117 k img/s (CNN). Raw logs:
+`results/fpga/`.
+
+### Speedup over baselines (batch-1 latency)
+
+A provisional run on the cloud CI container (Intel Xeon @ 2.1 GHz, AVX2), used to
+verify the baselines. The real laptop numbers come from `results/compare.py` after
+the laptop run.
+
+| Batch-1 latency | DNN | FPGA speedup | CNN | FPGA speedup |
+|---|---|---|---|---|
+| CPU INT8 naive, 1 thread | 32.1 µs | **9.8×** | 512 µs | **72×** |
+| CPU INT8 optimized (AVX2, best = 1 thread) | 6.0 µs | **1.8×** | 151 µs | **21×** |
+| FPGA v2 (sim, 200 MHz) | 3.29 µs | — | 7.11 µs | — |
+
+| Peak throughput | DNN | FPGA speedup | CNN | FPGA speedup |
+|---|---|---|---|---|
+| CPU INT8 optimized, 4 threads | 371 k img/s | **1.3×** | 18.1 k img/s | **12×** |
+| FPGA v2 (sim) | 498 k img/s | — | 218 k img/s | — |
+
+**Observations so far:**
+1. **The CNN is where the FPGA shines.** Its 1 064 parallel MAC lanes and fully
+   streaming conv→pool pipeline give 21× lower latency than one AVX2 core.
+2. **The DNN is memory-bound and small.** One AVX2 core already does 32 INT8 MACs per
+   instruction at about 3 GHz. The FPGA only won once fc1 got 512 MACs/cycle (v2).
+   With v1 (128 MACs/cycle), the CPU was faster.
+3. **Multithreading hurts CPU latency at batch 1** (6 µs → 129 µs for the DNN). Waking
+   worker threads costs more than the work per layer. Threads only help throughput,
+   which is why the table quotes the best thread count per column.
 
 ### GPU (RTX 4060 Laptop): *to be measured*
 
 `gpu/bench` writes `results/gpu/{correctness,ladder,sweep,energy}.csv`. The tables in
 [§5](#5-cuda-implementation-in-detail) and [§7](#7-comparative-study-methodology) get
-filled in from those files.
+filled in from those files, and `results/compare.py` adds the GPU rows to the speedup
+tables (naive CUDA, optimized CUDA, PyTorch GPU).
 
 ---
 
@@ -104,7 +147,14 @@ gpu/
   src/bench.cu             correctness, ladder, batch sweep, CUDA Graphs, energy
   profile_ncu.py           Nsight Compute profiling of every kernel variant
   CMakeLists.txt
-results/                   measured numbers (fpga/ now, gpu/ after the laptop run)
+baselines/
+  cpu_int8/cpu_infer.cpp   CPU INT8 baseline: naive + optimized (AVX2/NEON, threads)
+  cpu_int8/CMakeLists.txt
+  pytorch_bench.py         FP32 PyTorch baseline on CPU and CUDA
+results/
+  fpga/                    RTL simulation logs
+  compare.py               builds all speedup tables -> results/summary.md
+  cpu/ cpu_arm/ pytorch/ gpu/   written by the laptop / KV260 runs
 ```
 
 ---
@@ -170,36 +220,55 @@ at once, one per layer.
 ```
                  ┌──────────────────────── accel_ctrl: run FSM + perf counters ───────────────────────┐
  pixels 64b/beat │                                                                                     │
- ───────────────▶│ >>1 ─▶ fc1 784→256 ─▶ gearbox ─▶ fc2 256→128 ─▶ gearbox ─▶ fc3 128→10 ─▶ argmax ─▶│ class + logits
-                 │        16 lanes×8      16→8B      16 lanes×8      16→8B      10 lanes×8             │
-                 └─────────────────────────────────────────────────────────────────────────────────────┘
+ ───────────────▶│ >>1 ─▶ 8→16B ─▶ fc1 784→256 ─▶ 32→16B ─▶ fc2 256→128 ─▶ fc3 128→10 ─▶ argmax ─▶│ class + logits
+                 │                 32 lanes×16              16 lanes×16    10 lanes×16             │
+                 └─────────────────────────────────────────────────────────────────────────────────┘
                                                     dnn_top
 
  pixels ─▶ >>1 ─▶ gearbox 8→1 ─▶ conv1 1→16 ─▶ pool ─▶ FIFO ─▶ conv2 16→32 ─▶ pool ─▶ gearbox 32→16
-                                 8 lanes×9 taps                  4 lanes×144 taps
+                                 16 lanes×9 taps                 8 lanes×144 taps
         ─▶ fc1 1568→64 ─▶ fc2 64→10 ─▶ argmax                                          cnn_top
            16 lanes×16    10 lanes×16
 ```
 
-| Layer | Engine | Parallel MACs/cycle | Cycles/image | DSP48E2 (packed / unpacked) |
+**Three levels of pipelining and parallelism:**
+1. **Inside each layer, the datapath is pipelined:**
+   BRAM read → packed multiply → chunk sum → adder tree → accumulate → requant
+   multiply → round/shift → saturate. A new MAC beat starts **every cycle**.
+2. **Across layers, the network is pipelined:** every layer is an independent engine
+   with its own FSM and its own buffers.
+   * The FC layers double-buffer their input, so layer *l* works on image *n* while
+     layer *l−1* works on image *n+1*.
+   * The conv layers stream: conv2 starts on an image's first rows while conv1 is
+     still producing its last rows.
+3. **Inside each layer, the work is parallel:**
+   * FC layers: `P_OUT` output neurons × `P_IN` inputs per cycle.
+   * Conv layers: `P_OUT` output channels × 9 taps × `Cin` channels per cycle.
+
+| Layer (v2) | Engine | Parallel MACs/cycle | Cycles/image | DSP48E2 (packed / unpacked) |
 |---|---|---|---|---|
-| DNN fc1 | fc_layer P_IN=8, P_OUT=16 | 128 | 1 568 | 64 / 128 |
-| DNN fc2 | fc_layer 8×16 | 128 | 256 | 64 / 128 |
-| DNN fc3 | fc_layer 8×10 | 80 | 16 | 40 / 80 |
-| CNN conv1 | conv3x3 P_OUT=8, 9 taps | 72 | 1 684 | 36 / 72 |
-| CNN conv2 | conv3x3 P_OUT=4, 144 taps | 576 | 1 628 | 288 / 576 |
+| DNN fc1 | fc_layer P_IN=16, P_OUT=32 | 512 | 392 | 256 / 512 |
+| DNN fc2 | fc_layer 16×16 | 256 | 128 | 128 / 256 |
+| DNN fc3 | fc_layer 16×10 | 160 | 8 | 80 / 160 |
+| CNN conv1 | conv3x3 P_OUT=16, 9 taps | 144 | 900 | 72 / 144 |
+| CNN conv2 | conv3x3 P_OUT=8, 144 taps | 1 152 | 844 | 576 / 1 152 |
 | CNN fc1 | fc_layer 16×16 | 256 | 392 | 128 / 256 |
 | CNN fc2 | fc_layer 16×10 | 160 | 4 | 80 / 160 |
 
 The DSP column counts multiply DSPs only. Each requantizer lane adds about 2 more
-(a 32×16 multiply). With requantizers included, the DNN needs about 230 DSPs and the
-CNN about 590, out of 1 248 on the XCK26. Without packing, the CNN would need about
-1 120. These are design-level counts; the real figures will come from the Vivado
-utilization report (Roadmap).
+(a 32×16 multiply). With requantizers included, v2 needs about **560 DSPs (DNN)** and
+**about 940 DSPs (CNN)** out of 1 248 on the XCK26.
 
-**Pipeline balancing:** in the CNN, conv1 (1 684 cycles) and conv2 (1 628 cycles) were
-sized to need almost the same number of cycles per image, so neither one idles waiting
-for the other. The parallelism of each layer is chosen in `model/hw_config.json`.
+**Without DSP packing, the v2 CNN would need about 1 790 DSPs and would not fit at
+all.** Packing is what makes this level of parallelism possible. These are design-level
+counts; the real figures will come from the Vivado utilization report (Roadmap).
+
+**Pipeline balancing:** the slowest layer sets the throughput, so parallelism goes where
+the cycles are.
+* CNN: conv1 (900 cycles) and conv2 (844) are almost equal; fc1 (392) has slack.
+* DNN: fc1 (392 cycles) dominates, and the input stream itself needs 98 cycles per image.
+
+Each layer's parallelism is set in `model/hw_config.json` and by the top-level parameters.
 
 ### 4.2 Control: FSMs everywhere
 
@@ -228,7 +297,7 @@ for g in 0 .. N/P_OUT-1:            # one group of P_OUT output neurons
 * **Why output stationary:** the partial sums never leave the lane registers, so no
   memory is needed for partial results. Each activation word read from BRAM is reused
   `P_OUT` times (it is broadcast to all lanes).
-* **Wide weight word:** each cycle needs `P_OUT × P_IN` weights (128 bytes for DNN fc1).
+* **Wide weight word:** each cycle needs `P_OUT × P_IN` weights (512 bytes for DNN fc1 in v2).
   The export script lays them out so one BRAM word holds exactly what one cycle consumes.
   Vivado builds that word from several BRAMs side by side. This is the hardware version
   of a coalesced load.
@@ -244,8 +313,8 @@ for g in 0 .. N/P_OUT-1:            # one group of P_OUT output neurons
   instead of losing data.
 * **Pipeline:** issue → BRAM read (1) → `dot_packed` (3) → accumulate (1) → `requant` (3) → FIFO.
 
-**Measured:** DNN fc1 issues a MAC beat in **99.1 %** of all cycles across a 32-image run
-(1 568 of the 1 582 cycles per image).
+**Measured:** DNN fc1 issues a MAC beat in **97.7 %** of all cycles across a 32-image run
+(392 of the 401 cycles per image; it was 99.1 % in v1).
 
 ### 4.4 INT8 DSP packing (`dot_packed.sv`): two MACs per DSP slice
 
@@ -301,7 +370,8 @@ register window:
   No INT32 feature map exists anywhere.
 * The same credit-based FIFO scheme as `fc_layer` lets the window advance while earlier
   pixels are still in the pipeline (fully pipelined: one group per cycle).
-* `conv2` has 144-term dot products: 9 taps × 16 channels, 4 lanes, 288 packed DSPs.
+* `conv2` has 144-term dot products (9 taps × 16 channels) on 8 lanes: 1 152 MACs per
+  cycle on 576 packed DSPs.
 
 ### 4.6 Streaming max pool and layer fusion (`maxpool2x2.sv`)
 
@@ -314,7 +384,7 @@ pipeline, and neither the pre-pool nor the pooled feature map is ever stored in 
 starved conv2 for a whole row at a time, and conv2 then stalled conv1. Adding a
 16-entry `stream_fifo` between pool1 and conv2 decoupled the two:
 
-| CNN, 8-image run | Without FIFO | With FIFO |
+| CNN v1, 8-image run | Without FIFO | With FIFO |
 |---|---|---|
 | Cycles per image | 2 297 | 1 760 (**1.30× throughput**) |
 | Latency | 13.9 µs | 11.5 µs |
@@ -337,6 +407,33 @@ testbench prints them, and on the board they will be read over AXI-Lite.
   port, which exercises every valid/ready path and credit counter.
 * `-DPACK=0` checks that the unpacked datapath gives identical results.
 * `fpga/tb/tb_dot_packed.sv` is the exhaustive-corner unit test for the packing arithmetic.
+
+### 4.9 Design-space exploration: parallelism and pipelining
+
+Every step below was measured in the cycle-accurate simulation and stayed bit-exact on
+32 images, with and without random stalls.
+
+| Step | Change | DNN latency | DNN throughput | CNN latency | CNN throughput |
+|---|---|---|---|---|---|
+| v1 | fc 16×8 lanes; conv1 8 lanes, conv2 4 lanes | 9.86 µs | 126 k/s | 13.9 µs | 87 k/s |
+| v1 + FIFO | decoupling FIFO pool1→conv2 (§4.6) | — | — | 11.5 µs | 117 k/s |
+| v2a | DNN fc1 32×16 (4× MACs), fc2 16×16; conv1 16 lanes, conv2 8 lanes | **3.29 µs** | **498 k/s** | 7.92 µs | 184 k/s |
+| v2 | conv credit window sized to the pipeline depth | 3.29 µs | 498 k/s | **7.11 µs** | **218 k/s** |
+
+What each step taught:
+* **Parallelism has to go to the bottleneck layer.** In v1 the DNN spent 1 568 of
+  1 582 cycles per image in fc1. Giving fc1 4× the MAC lanes cut latency 3× and raised
+  throughput 4×.
+* **More lanes expose the next pipeline limit.** With conv1 issuing every cycle (G = 1),
+  its 8-entry output-credit window became smaller than its 8-cycle issue→result
+  pipeline, so issue stalled about 28 % of the time. Raising the credit window to
+  `2·PIPE` restored full rate: 1 084 → 916 cycles per image (+18 %). The
+  inter-layer FIFO depth made no difference here (16, 32, 64 and 128 entries all
+  measured the same), which pointed at the credit window.
+* **The remaining limit is structural.** conv1 walks the 30×30 padded raster at one
+  position per cycle (900 cycles). The 116 padding positions carry no MACs, so 85.6 %
+  MAC utilization is 98 % of what this architecture allows. The next level would be
+  pixel parallelism (two windows per cycle), at about 2× the conv1 DSPs.
 
 ---
 
@@ -504,6 +601,46 @@ expose power through NVML. In that case, run the sweep while logging
 divide the average power by the measured images/s. The FPGA side uses the Vivado
 post-implementation power report (later, a board measurement).
 
+### 5.6 Baselines: CPU and PyTorch
+
+A speedup is only meaningful against a fair baseline, so the study has four of them.
+All four run the same trained networks, and the two INT8 ones run the same INT8 integers.
+
+**CPU INT8: `baselines/cpu_int8/cpu_infer.cpp`.** Bit-exact with `golden.py`; it checks
+itself before timing.
+
+| Version | What it does | Why |
+|---|---|---|
+| `naive` | direct nested loops, one thread, compiled with `-O3` | the textbook implementation: "what you would write first" |
+| `optimized` | **im2col** per output row; **SIMD INT8 dot products**; **register blocking** (4 output rows per pass reuse each activation vector); **persistent thread pool** | the fair, tuned CPU baseline |
+
+SIMD per platform:
+* **x86 (AVX2):** `_mm256_maddubs_epi16` multiplies 32 unsigned×signed byte pairs and
+  adds neighbours to int16, then `_mm256_madd_epi16` widens to int32. This is safe
+  because activations are 7-bit: `2·127·127 = 32 258 < 32 767`, so the int16 step
+  cannot saturate.
+* **ARM (NEON, KV260 Cortex-A53):** `vmull_s8` + `vmlal_s8`, then `vpadalq_s16`.
+
+Thread pool: workers sleep on a condition variable between jobs, and the caller
+works too. It reports 1 thread and all threads. Latency uses the best thread count,
+which at batch 1 is usually one, because thread wake-up costs more than the work.
+
+The same source builds on the laptop and natively on the KV260's ARM cores. The
+"FPGA vs the CPU on the same chip" comparison is the fairest one for an edge SoC, and
+it is how the TinyYOLOv3-FPGA KV260 project reported its 10.5× result.
+
+**PyTorch FP32: `baselines/pytorch_bench.py`.** The trained FP32 model in eager PyTorch,
+on CPU (1 thread and all threads) and on CUDA. This is the "no hand-written kernels at
+all" reference, measured as median batch-1 latency and batch-1024/4096 throughput.
+
+**Naive CUDA:** the `naive` row of `gpu/bench` (v0 GEMM + direct conv). Comparing it with
+the optimized CUDA rows isolates the value of kernel optimization on the same GPU.
+
+**`results/compare.py`** reads every CSV and simulation log and prints the final tables.
+For each model it lists batch-1 latency and best throughput for every implementation,
+with speedup columns vs CPU naive, vs CPU optimized and vs PyTorch CPU, followed by the
+CUDA ladder. It also writes `results/summary.md`.
+
 ---
 
 ## 6. FPGA ↔ GPU concept map
@@ -543,17 +680,20 @@ post-implementation power report (later, a board measurement).
 
 **Expected shape of the result:** the FPGA should win at batch-1 latency and in energy
 per image. The GPU should win by a wide margin in throughput at large batch, where
-thousands of INT8 lanes run at about 2 GHz against the FPGA's ~1 000 MAC units at
+thousands of INT8 lanes run at about 2 GHz against the FPGA's ~1 700 (CNN) MAC lanes at
 200 MHz. These are expectations, not results; the table below is filled only from
 measurements.
 
-| | FPGA KV260 | GPU RTX 4060 Laptop |
-|---|---|---|
-| DNN latency, batch 1 | 9.9 µs (sim) | |
-| CNN latency, batch 1 | 11.5 µs (sim) | |
-| DNN throughput | 126 k img/s (sim) | |
-| CNN throughput | 117 k img/s (sim) | |
-| Energy / image | pending (Vivado power) | |
+| | CPU naive | CPU optimized | KV260 ARM | PyTorch CPU | PyTorch GPU | CUDA naive | CUDA optimized | FPGA KV260 |
+|---|---|---|---|---|---|---|---|---|
+| DNN latency, batch 1 | | | | | | | | 3.29 µs (sim) |
+| CNN latency, batch 1 | | | | | | | | 7.11 µs (sim) |
+| DNN throughput | | | | | | | | 498 k img/s (sim) |
+| CNN throughput | | | | | | | | 218 k img/s (sim) |
+| Energy / image | | | | | | | | pending (Vivado power) |
+
+`python results/compare.py` fills this from the CSVs, with the speedup of every row
+relative to CPU naive, CPU optimized and PyTorch CPU.
 
 ---
 
@@ -591,6 +731,25 @@ python profile_ncu.py                            # Nsight Compute (Administrator
 ```
 Run `model/export.py` first: it creates `gpu/data/`.
 
+### 8.4 Baselines and the speedup tables
+```bash
+# CPU INT8 baseline (laptop: x86/AVX2)
+cd baselines/cpu_int8
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release
+mkdir -p ../../results/cpu
+./build/cpu_infer --data ../../gpu/data --out ../../results/cpu   # Windows: build\Release\cpu_infer.exe
+
+# Same program on the KV260 (Ubuntu on the board, Cortex-A53/NEON)
+g++ -O3 -mcpu=cortex-a53 -std=c++17 -pthread cpu_infer.cpp -o cpu_infer
+mkdir -p ../../results/cpu_arm && ./cpu_infer --data ../../gpu/data --out ../../results/cpu_arm
+
+# PyTorch FP32 baseline (CPU + CUDA if available)
+python baselines/pytorch_bench.py
+
+# All tables
+python results/compare.py          # prints markdown, writes results/summary.md
+```
+
 ---
 
 <a name="roadmap"></a>
@@ -598,6 +757,8 @@ Run `model/export.py` first: it creates `gpu/data/`.
 
 * [ ] **Build and run the CUDA bench on the RTX 4060.** The code has not been compiled
   yet; fix anything the compiler finds, then fill §5.4 and §7 from the CSVs.
+* [ ] **Baselines on the real machines:** `cpu_infer` + `pytorch_bench.py` on the laptop,
+  `cpu_infer` on the KV260's ARM cores, then `compare.py` for the final speedup tables.
 * [ ] **Nsight Compute profiles** for each ladder step (`profile_ncu.py`), with the key
   metric added to each row.
 * [ ] **Vivado synthesis for XCK26:** check that each `dot_packed` packed product maps
