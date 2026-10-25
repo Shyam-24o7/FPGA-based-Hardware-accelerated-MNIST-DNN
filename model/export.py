@@ -81,6 +81,10 @@ def export_model(name, params, images, labels, n_sim):
         else:
             assert layer["w"].shape == (lcfg["cout"], 3, 3, lcfg["cin"])
             words = conv_weight_words(layer["w"], lcfg["p_out"])
+        # fpga/rtl/requant.sv feeds the accumulator to a 27-bit DSP port
+        worst = int((np.abs(layer["w"].reshape(len(layer["b"]), -1).astype(np.int64)).sum(1) * 127
+                     + np.abs(layer["b"].astype(np.int64))).max())
+        assert worst < 2**26, f"{name}.{lname}: worst-case |acc| {worst} does not fit requant's 27 bits"
         write_mem(os.path.join(FPGA_MEM, f"{name}_{lname}_w.mem"), words,
                   f"{name}.{lname} weights, {len(words)} words")
         write_mem(os.path.join(FPGA_MEM, f"{name}_{lname}_p.mem"), param_words(layer, lcfg["p_out"]),
