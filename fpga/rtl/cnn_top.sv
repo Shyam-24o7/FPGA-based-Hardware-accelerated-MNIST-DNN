@@ -26,6 +26,7 @@ module cnn_top #(
     parameter int    F1_IN   = 16,
     parameter int    F1_OUT  = 16,
     parameter int    F2_IN   = 16,
+    parameter int    F2_OUT  = 10,     // 2 or 10 (argmax takes 10/F2_OUT beats)
     parameter string CONV1_W = "mem/cnn_conv1_w.mem",
     parameter string CONV1_P = "mem/cnn_conv1_p.mem",
     parameter string CONV2_W = "mem/cnn_conv2_w.mem",
@@ -136,16 +137,16 @@ module cnn_top #(
         .m_valid(g2_v), .m_ready(g2_r), .m_data(g2_d));
 
     // fc2 : 64 -> 10, raw logits
-    logic             f2_v, f2_r;
-    logic [B*320-1:0] f2_d;
-    fc_layer #(.K(64), .N(10), .P_IN(F2_IN), .P_OUT(10), .B(B), .LAST(1), .PACK(PACK),
+    logic                    f2_v, f2_r;
+    logic [B*F2_OUT*32-1:0]  f2_d;
+    fc_layer #(.K(64), .N(10), .P_IN(F2_IN), .P_OUT(F2_OUT), .B(B), .LAST(1), .PACK(PACK),
                .WFILE(FC2_W), .PFILE(FC2_P)) u_fc2 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g2_v), .s_ready(g2_r), .s_data(g2_d),
         .m_valid(f2_v), .m_ready(f2_r), .m_data(f2_d),
         .busy(busy[3]), .mac_active(mac[3]));
 
-    argmax_stream #(.N(10), .P(10), .LANES(B)) u_argmax (
+    argmax_stream #(.N(10), .P(F2_OUT), .LANES(B)) u_argmax (
         .clk(clk), .rst_n(rst_n),
         .s_valid(f2_v), .s_ready(f2_r), .s_data(f2_d),
         .m_valid(r_valid), .m_ready(r_ready), .m_class(r_class), .m_logits(r_logits));

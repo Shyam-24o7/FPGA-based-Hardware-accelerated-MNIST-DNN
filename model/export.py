@@ -1,10 +1,14 @@
 """Export INT8 parameters and test vectors for the FPGA and the GPU.
 
-FPGA (fpga/mem/, $readmemh hex, one memory word per line, byte 0 = LSB):
-  {model}_{layer}_w.mem   weight words laid out for the layer's P_IN/P_OUT
-  {model}_{layer}_p.mem   per-lane {8'b0, sh[7:0], M[15:0], bias[31:0]}
-  {model}_images.mem      test images, 8 pixels per 64-bit beat
-  {model}_expected.mem    per image: class, then 10 int32 logits
+FPGA (fpga/mem/, $readmemh hex, one memory word per line, byte 0 = LSB),
+per design point of model/hw_config.json ({design} = dnn, cnn, dnn_tp, ...):
+  {design}_{layer}_w.mem   weight words laid out for the layer's P_IN/P_OUT
+  {design}_{layer}_p.mem   per-lane {8'b0, sh[7:0], M[15:0], bias[31:0]}
+  {design}_params.svh      `define DUT_PARAMS / `define B: the top-level
+                           parameter overrides of that design point
+per model:
+  {model}_images.mem       test images, 8 pixels per 64-bit beat
+  {model}_expected.mem     per image: class, then 10 int32 logits
 GPU (gpu/data/, little-endian raw binaries):
   {model}_{layer}_{w,b,m,sh}.bin, mnist_test_{images,labels}.bin,
   {model}_golden_logits.bin (int32 [10000, 10])
@@ -23,8 +27,17 @@ import mnist
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG = json.load(open(os.path.join(ROOT, "model", "hw_config.json")))
+DESIGNS = {k: v for k, v in CFG.items() if not k.startswith("_") and "layers" in v}
 FPGA_MEM = os.path.join(ROOT, "fpga", "mem")
 GPU_DATA = os.path.join(ROOT, "gpu", "data")
+
+# Top-level parameter names of dnn_top / cnn_top for each layer
+TOP_PARAMS = {
+    "dnn": {"fc1": ("P1_IN", "P1_OUT", "FC1"), "fc2": ("P2_IN", "P2_OUT", "FC2"),
+            "fc3": ("P3_IN", "P3_OUT", "FC3")},
+    "cnn": {"conv1": (None, "C1_POUT", "CONV1"), "conv2": (None, "C2_POUT", "CONV2"),
+            "fc1": ("F1_IN", "F1_OUT", "FC1"), "fc2": ("F2_IN", "F2_OUT", "FC2")},
+}
 
 
 def word_hex(byte_row):
@@ -70,28 +83,48 @@ def conv_weight_words(w, p_out):
     return [word_hex(wb[g * p_out:(g + 1) * p_out].reshape(-1)) for g in range(cout // p_out)]
 
 
-def export_model(name, params, images, labels, n_sim):
-    fwd = golden.dnn_forward if name == "dnn" else golden.cnn_forward
-    for lcfg in CFG[name]["layers"]:
+def export_design(design, dcfg, params):
+    """Weight/parameter memories of one FPGA design point + its parameter header."""
+    model = dcfg.get("model", design)
+    overrides = [f".B({dcfg['b']})"]
+    for lcfg in dcfg["layers"]:
         lname = lcfg["name"]
         layer = params[lname]
         if lcfg["type"] == "fc":
             assert layer["w"].shape == (lcfg["out"], lcfg["in"])
+            assert lcfg["in"] % lcfg["p_in"] == 0 and lcfg["out"] % lcfg["p_out"] == 0
             words = fc_weight_words(layer["w"], lcfg["p_in"], lcfg["p_out"])
         else:
             assert layer["w"].shape == (lcfg["cout"], 3, 3, lcfg["cin"])
+            assert lcfg["cout"] % lcfg["p_out"] == 0
             words = conv_weight_words(layer["w"], lcfg["p_out"])
+        assert lcfg["p_out"] % 2 == 0, "dot_packed pairs output lanes"
         # fpga/rtl/requant.sv feeds the accumulator to a 27-bit DSP port
         worst = int((np.abs(layer["w"].reshape(len(layer["b"]), -1).astype(np.int64)).sum(1) * 127
                      + np.abs(layer["b"].astype(np.int64))).max())
-        assert worst < 2**26, f"{name}.{lname}: worst-case |acc| {worst} does not fit requant's 27 bits"
-        write_mem(os.path.join(FPGA_MEM, f"{name}_{lname}_w.mem"), words,
-                  f"{name}.{lname} weights, {len(words)} words")
-        write_mem(os.path.join(FPGA_MEM, f"{name}_{lname}_p.mem"), param_words(layer, lcfg["p_out"]),
-                  f"{name}.{lname} lane params {{sh, M, bias}}")
+        assert worst < 2**26, f"{model}.{lname}: worst-case |acc| {worst} does not fit requant's 27 bits"
+        wfile, pfile = f"{design}_{lname}_w.mem", f"{design}_{lname}_p.mem"
+        write_mem(os.path.join(FPGA_MEM, wfile), words, f"{design}.{lname} weights, {len(words)} words")
+        write_mem(os.path.join(FPGA_MEM, pfile), param_words(layer, lcfg["p_out"]),
+                  f"{design}.{lname} lane params {{sh, M, bias}}")
+        p_in, p_out, files = TOP_PARAMS[model][lname]
+        if p_in:
+            overrides.append(f".{p_in}({lcfg['p_in']})")
+        overrides.append(f".{p_out}({lcfg['p_out']})")
+        overrides += [f'.{files}_W("mem/{wfile}")', f'.{files}_P("mem/{pfile}")']
+    with open(os.path.join(FPGA_MEM, f"{design}_params.svh"), "w") as f:
+        f.write(f"// {design}: {model} design point from model/hw_config.json (written by export.py)\n")
+        f.write(f"`define B {dcfg['b']}\n")
+        f.write("`define DUT_PARAMS " + ", ".join(overrides) + "\n")
+
+
+def export_model(name, params, images, labels, n_sim):
+    """GPU binaries, golden logits and simulation test vectors of one model."""
+    fwd = golden.dnn_forward if name == "dnn" else golden.cnn_forward
+    for lname in params["_layers"]:
         for key in ("w", "b", "m", "sh"):
             dtype = np.int8 if key == "w" else np.int32
-            layer[key].astype(dtype).tofile(os.path.join(GPU_DATA, f"{name}_{lname}_{key}.bin"))
+            params[lname][key].astype(dtype).tofile(os.path.join(GPU_DATA, f"{name}_{lname}_{key}.bin"))
 
     logits = np.concatenate([fwd(params, images[i:i + 1000]) for i in range(0, len(images), 1000)])
     assert np.all(np.abs(logits) < 2**31)
@@ -122,6 +155,10 @@ def main():
     labels.tofile(os.path.join(GPU_DATA, "mnist_test_labels.bin"))
     for name in ("dnn", "cnn"):
         params = golden.load_params(os.path.join(ROOT, "model", "out", f"{name}_int8.npz"))
+        for design, dcfg in DESIGNS.items():
+            if dcfg.get("model", design) == name:
+                export_design(design, dcfg, params)
+                print(f"[{design}] B={dcfg['b']} memories and {design}_params.svh written")
         export_model(name, params, images, labels, args.sim_images)
 
 

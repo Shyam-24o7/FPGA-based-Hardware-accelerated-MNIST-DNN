@@ -1,6 +1,7 @@
 {
-  "_comment": "Single source of truth for model shapes and FPGA parallelism. export.py writes RTL memories laid out for these values and checks them against the RTL top-level parameters.",
+  "_comment": "Single source of truth for model shapes and FPGA parallelism. Each entry is one FPGA design point of a model ('model' defaults to the entry name). export.py writes the weight memories laid out for its P_IN/P_OUT plus fpga/mem/<design>_params.svh, the matching top-level parameter overrides. b = image lanes (images processed in lockstep). dnn/cnn are the latency-optimised points, *_tp the throughput-optimised ones.",
   "dnn": {
+    "b": 1,
     "layers": [
       {"name": "fc1", "type": "fc", "in": 784, "out": 256, "p_in": 16, "p_out": 32, "relu": true},
       {"name": "fc2", "type": "fc", "in": 256, "out": 128, "p_in": 16, "p_out": 16, "relu": true},
@@ -8,11 +9,31 @@
     ]
   },
   "cnn": {
+    "b": 1,
     "layers": [
       {"name": "conv1", "type": "conv3x3", "h": 28, "w": 28, "cin": 1,  "cout": 16, "p_out": 16, "relu": true, "pool": true},
       {"name": "conv2", "type": "conv3x3", "h": 14, "w": 14, "cin": 16, "cout": 32, "p_out": 8, "relu": true, "pool": true},
       {"name": "fc1",   "type": "fc", "in": 1568, "out": 64, "p_in": 16, "p_out": 16, "relu": true},
       {"name": "fc2",   "type": "fc", "in": 64,   "out": 10, "p_in": 16, "p_out": 10, "relu": false}
+    ]
+  },
+  "dnn_tp": {
+    "model": "dnn",
+    "b": 3,
+    "layers": [
+      {"name": "fc1", "type": "fc", "in": 784, "out": 256, "p_in": 16, "p_out": 32, "relu": true},
+      {"name": "fc2", "type": "fc", "in": 256, "out": 128, "p_in": 16, "p_out": 8,  "relu": true},
+      {"name": "fc3", "type": "fc", "in": 128, "out": 10,  "p_in": 16, "p_out": 2,  "relu": false}
+    ]
+  },
+  "cnn_tp": {
+    "model": "cnn",
+    "b": 3,
+    "layers": [
+      {"name": "conv1", "type": "conv3x3", "h": 28, "w": 28, "cin": 1,  "cout": 16, "p_out": 8, "relu": true, "pool": true},
+      {"name": "conv2", "type": "conv3x3", "h": 14, "w": 14, "cin": 16, "cout": 32, "p_out": 4, "relu": true, "pool": true},
+      {"name": "fc1",   "type": "fc", "in": 1568, "out": 64, "p_in": 16, "p_out": 4, "relu": true},
+      {"name": "fc2",   "type": "fc", "in": 64,   "out": 10, "p_in": 16, "p_out": 2, "relu": false}
     ]
   },
   "quant": {

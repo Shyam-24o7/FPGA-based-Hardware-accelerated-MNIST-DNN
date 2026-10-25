@@ -25,6 +25,7 @@ module dnn_top #(
     parameter int    P2_IN   = 16,
     parameter int    P2_OUT  = 16,
     parameter int    P3_IN   = 16,
+    parameter int    P3_OUT  = 10,     // 2 or 10 (argmax takes 10/P3_OUT beats)
     parameter string FC1_W   = "mem/dnn_fc1_w.mem",
     parameter string FC1_P   = "mem/dnn_fc1_p.mem",
     parameter string FC2_W   = "mem/dnn_fc2_w.mem",
@@ -106,16 +107,16 @@ module dnn_top #(
         .m_valid(g2_v), .m_ready(g2_r), .m_data(g2_d));
 
     // fc3 : 128 -> 10, raw logits
-    logic           f3_v, f3_r;
-    logic [B*320-1:0] f3_d;
-    fc_layer #(.K(128), .N(10), .P_IN(P3_IN), .P_OUT(10), .B(B), .LAST(1), .PACK(PACK),
+    logic                    f3_v, f3_r;
+    logic [B*P3_OUT*32-1:0]  f3_d;
+    fc_layer #(.K(128), .N(10), .P_IN(P3_IN), .P_OUT(P3_OUT), .B(B), .LAST(1), .PACK(PACK),
                .WFILE(FC3_W), .PFILE(FC3_P)) u_fc3 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g2_v), .s_ready(g2_r), .s_data(g2_d),
         .m_valid(f3_v), .m_ready(f3_r), .m_data(f3_d),
         .busy(busy[2]), .mac_active(mac[2]));
 
-    argmax_stream #(.N(10), .P(10), .LANES(B)) u_argmax (
+    argmax_stream #(.N(10), .P(P3_OUT), .LANES(B)) u_argmax (
         .clk(clk), .rst_n(rst_n),
         .s_valid(f3_v), .s_ready(f3_r), .s_data(f3_d),
         .m_valid(r_valid), .m_ready(r_ready), .m_class(r_class), .m_logits(r_logits));

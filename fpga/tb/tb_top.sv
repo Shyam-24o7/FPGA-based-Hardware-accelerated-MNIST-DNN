@@ -7,8 +7,25 @@
 // Define STALL for random input gaps and result back-pressure.
 // Define B (image lanes, default 1): images g*B .. g*B+B-1 travel together,
 // lane b of every input beat carries image g*B+b. N_IMG must be a multiple of B.
+// Define TP to test the throughput design point: its B, parallelism and
+// memory files come from mem/{dnn,cnn}_tp_params.svh (written by export.py;
+// add fpga/mem to the include path).
 // =============================================================================
 `timescale 1ns/1ps
+
+`ifdef TP
+`ifdef CNN
+`include "cnn_tp_params.svh"
+`else
+`include "dnn_tp_params.svh"
+`endif
+`endif
+`ifndef B
+`define B 1
+`endif
+`ifndef DUT_PARAMS
+`define DUT_PARAMS .B(`B)
+`endif
 
 module tb_top;
 `ifdef CNN
@@ -20,9 +37,6 @@ module tb_top;
 `endif
 `ifndef N_IMG
     `define N_IMG 32
-`endif
-`ifndef B
-    `define B 1
 `endif
     localparam int N_IMG = `N_IMG;
     localparam int B     = `B;
@@ -45,9 +59,9 @@ module tb_top;
     `define PACK 1
 `endif
 `ifdef CNN
-    cnn_top #(.PACK(`PACK), .B(B)) dut (
+    cnn_top #(.PACK(`PACK), `DUT_PARAMS) dut (
 `else
-    dnn_top #(.PACK(`PACK), .B(B)) dut (
+    dnn_top #(.PACK(`PACK), `DUT_PARAMS) dut (
 `endif
         .clk(clk), .rst_n(rst_n), .start(start), .num_images(16'(N_IMG)),
         .running(running), .done(done),
