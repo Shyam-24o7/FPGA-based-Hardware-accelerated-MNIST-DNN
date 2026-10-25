@@ -31,13 +31,16 @@ DESIGNS = {k: v for k, v in CFG.items() if not k.startswith("_") and "layers" in
 FPGA_MEM = os.path.join(ROOT, "fpga", "mem")
 GPU_DATA = os.path.join(ROOT, "gpu", "data")
 
-# Top-level parameter names of dnn_top / cnn_top for each layer
+# Top-level parameter names of dnn_top / cnn_top for each layer:
+# (P_IN, P_OUT, memory-file prefix, multiplier mode)
 TOP_PARAMS = {
-    "dnn": {"fc1": ("P1_IN", "P1_OUT", "FC1"), "fc2": ("P2_IN", "P2_OUT", "FC2"),
-            "fc3": ("P3_IN", "P3_OUT", "FC3")},
-    "cnn": {"conv1": (None, "C1_POUT", "CONV1"), "conv2": (None, "C2_POUT", "CONV2"),
-            "fc1": ("F1_IN", "F1_OUT", "FC1"), "fc2": ("F2_IN", "F2_OUT", "FC2")},
+    "dnn": {"fc1": ("P1_IN", "P1_OUT", "FC1", "FC1_PACK"), "fc2": ("P2_IN", "P2_OUT", "FC2", "FC2_PACK"),
+            "fc3": ("P3_IN", "P3_OUT", "FC3", "FC3_PACK")},
+    "cnn": {"conv1": (None, "C1_POUT", "CONV1", "C1_PACK"), "conv2": (None, "C2_POUT", "CONV2", "C2_PACK"),
+            "fc1": ("F1_IN", "F1_OUT", "FC1", "F1_PACK"), "fc2": ("F2_IN", "F2_OUT", "FC2", "F2_PACK")},
 }
+# hw_config "mult": "dsp" (default, two INT8 MACs per DSP48E2) or "lut" (LUT multipliers)
+PACK_MODE = {"dsp": None, "lut": 2}
 
 
 def word_hex(byte_row):
@@ -107,10 +110,13 @@ def export_design(design, dcfg, params):
         write_mem(os.path.join(FPGA_MEM, wfile), words, f"{design}.{lname} weights, {len(words)} words")
         write_mem(os.path.join(FPGA_MEM, pfile), param_words(layer, lcfg["p_out"]),
                   f"{design}.{lname} lane params {{sh, M, bias}}")
-        p_in, p_out, files = TOP_PARAMS[model][lname]
+        p_in, p_out, files, pack = TOP_PARAMS[model][lname]
         if p_in:
             overrides.append(f".{p_in}({lcfg['p_in']})")
         overrides.append(f".{p_out}({lcfg['p_out']})")
+        mode = PACK_MODE[lcfg.get("mult", "dsp")]
+        if mode is not None:
+            overrides.append(f".{pack}({mode})")
         overrides += [f'.{files}_W("mem/{wfile}")', f'.{files}_P("mem/{pfile}")']
     with open(os.path.join(FPGA_MEM, f"{design}_params.svh"), "w") as f:
         f.write(f"// {design}: {model} design point from model/hw_config.json (written by export.py)\n")

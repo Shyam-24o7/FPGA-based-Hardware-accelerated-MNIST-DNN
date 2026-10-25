@@ -27,6 +27,11 @@ module cnn_top #(
     parameter int    F1_OUT  = 16,
     parameter int    F2_IN   = 16,
     parameter int    F2_OUT  = 10,     // 2 or 10 (argmax takes 10/F2_OUT beats)
+    // Multiplier mode per layer (dot_packed PACK: 1 packed DSP, 0 DSP, 2 LUT)
+    parameter int    C1_PACK = PACK,
+    parameter int    C2_PACK = PACK,
+    parameter int    F1_PACK = PACK,
+    parameter int    F2_PACK = PACK,
     parameter string CONV1_W = "mem/cnn_conv1_w.mem",
     parameter string CONV1_P = "mem/cnn_conv1_p.mem",
     parameter string CONV2_W = "mem/cnn_conv2_w.mem",
@@ -73,7 +78,7 @@ module cnn_top #(
     // conv1 : 28x28x1 -> 28x28x16, then pool -> 14x14x16
     logic             c1_v, c1_r;
     logic [B*128-1:0] c1_d;
-    conv3x3_layer #(.H(28), .W(28), .CIN(1), .COUT(16), .P_OUT(C1_POUT), .B(B), .PACK(PACK),
+    conv3x3_layer #(.H(28), .W(28), .CIN(1), .COUT(16), .P_OUT(C1_POUT), .B(B), .PACK(C1_PACK),
                     .WFILE(CONV1_W), .PFILE(CONV1_P)) u_conv1 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(px_v), .s_ready(px_r), .s_data(px_d),
@@ -97,7 +102,7 @@ module cnn_top #(
     // conv2 : 14x14x16 -> 14x14x32, then pool -> 7x7x32
     logic             c2_v, c2_r;
     logic [B*256-1:0] c2_d;
-    conv3x3_layer #(.H(14), .W(14), .CIN(16), .COUT(32), .P_OUT(C2_POUT), .B(B), .PACK(PACK),
+    conv3x3_layer #(.H(14), .W(14), .CIN(16), .COUT(32), .P_OUT(C2_POUT), .B(B), .PACK(C2_PACK),
                     .WFILE(CONV2_W), .PFILE(CONV2_P)) u_conv2 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(b1_v), .s_ready(b1_r), .s_data(b1_d),
@@ -122,7 +127,7 @@ module cnn_top #(
     // fc1 : 1568 -> 64
     logic                  f1_v, f1_r;
     logic [B*F1_OUT*8-1:0] f1_d;
-    fc_layer #(.K(1568), .N(64), .P_IN(F1_IN), .P_OUT(F1_OUT), .B(B), .PACK(PACK),
+    fc_layer #(.K(1568), .N(64), .P_IN(F1_IN), .P_OUT(F1_OUT), .B(B), .PACK(F1_PACK),
                .WFILE(FC1_W), .PFILE(FC1_P)) u_fc1 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g1_v), .s_ready(g1_r), .s_data(g1_d),
@@ -139,7 +144,7 @@ module cnn_top #(
     // fc2 : 64 -> 10, raw logits
     logic                    f2_v, f2_r;
     logic [B*F2_OUT*32-1:0]  f2_d;
-    fc_layer #(.K(64), .N(10), .P_IN(F2_IN), .P_OUT(F2_OUT), .B(B), .LAST(1), .PACK(PACK),
+    fc_layer #(.K(64), .N(10), .P_IN(F2_IN), .P_OUT(F2_OUT), .B(B), .LAST(1), .PACK(F2_PACK),
                .WFILE(FC2_W), .PFILE(FC2_P)) u_fc2 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g2_v), .s_ready(g2_r), .s_data(g2_d),

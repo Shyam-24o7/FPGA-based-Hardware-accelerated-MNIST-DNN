@@ -26,6 +26,10 @@ module dnn_top #(
     parameter int    P2_OUT  = 16,
     parameter int    P3_IN   = 16,
     parameter int    P3_OUT  = 10,     // 2 or 10 (argmax takes 10/P3_OUT beats)
+    // Multiplier mode per layer (dot_packed PACK: 1 packed DSP, 0 DSP, 2 LUT)
+    parameter int    FC1_PACK = PACK,
+    parameter int    FC2_PACK = PACK,
+    parameter int    FC3_PACK = PACK,
     parameter string FC1_W   = "mem/dnn_fc1_w.mem",
     parameter string FC1_P   = "mem/dnn_fc1_p.mem",
     parameter string FC2_W   = "mem/dnn_fc2_w.mem",
@@ -75,7 +79,7 @@ module dnn_top #(
     // fc1 : 784 -> 256
     logic                   f1_v, f1_r;
     logic [B*P1_OUT*8-1:0]  f1_d;
-    fc_layer #(.K(784), .N(256), .P_IN(P1_IN), .P_OUT(P1_OUT), .B(B), .PACK(PACK),
+    fc_layer #(.K(784), .N(256), .P_IN(P1_IN), .P_OUT(P1_OUT), .B(B), .PACK(FC1_PACK),
                .WFILE(FC1_W), .PFILE(FC1_P)) u_fc1 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(x_v), .s_ready(x_r), .s_data(x_d),
@@ -92,7 +96,7 @@ module dnn_top #(
     // fc2 : 256 -> 128
     logic                   f2_v, f2_r;
     logic [B*P2_OUT*8-1:0]  f2_d;
-    fc_layer #(.K(256), .N(128), .P_IN(P2_IN), .P_OUT(P2_OUT), .B(B), .PACK(PACK),
+    fc_layer #(.K(256), .N(128), .P_IN(P2_IN), .P_OUT(P2_OUT), .B(B), .PACK(FC2_PACK),
                .WFILE(FC2_W), .PFILE(FC2_P)) u_fc2 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g1_v), .s_ready(g1_r), .s_data(g1_d),
@@ -109,7 +113,7 @@ module dnn_top #(
     // fc3 : 128 -> 10, raw logits
     logic                    f3_v, f3_r;
     logic [B*P3_OUT*32-1:0]  f3_d;
-    fc_layer #(.K(128), .N(10), .P_IN(P3_IN), .P_OUT(P3_OUT), .B(B), .LAST(1), .PACK(PACK),
+    fc_layer #(.K(128), .N(10), .P_IN(P3_IN), .P_OUT(P3_OUT), .B(B), .LAST(1), .PACK(FC3_PACK),
                .WFILE(FC3_W), .PFILE(FC3_P)) u_fc3 (
         .clk(clk), .rst_n(rst_n),
         .s_valid(g2_v), .s_ready(g2_r), .s_data(g2_d),

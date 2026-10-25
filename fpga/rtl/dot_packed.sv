@@ -25,7 +25,9 @@
 // cycle chained 8 DSPs combinationally and limited the clock to ~114 MHz.)
 //
 // PACK = 0 instantiates two plain multipliers per term (the ablation that
-// shows the DSP saving), with the same structure and latency.
+// shows the DSP saving), with the same structure and latency. PACK = 2 is the
+// same with the multipliers in LUTs (mul_s8u8), for layers whose DSPs are
+// better spent elsewhere.
 //
 // Latency LAT (from term 0's arrival to s0/s1), fully pipelined:
 //   1 operand registers + 1 multiply + CHUNK cascade + 1 extraction
@@ -109,19 +111,21 @@ module dot_packed #(
                 end
             end
         end else begin : g_nopack
+            // PACK = 0: two plain multipliers per term in DSPs (the ablation)
+            // PACK = 2: the same in LUTs, to free DSPs for other layers
             logic signed [7:0]  w0r [NP], w1r [NP];
-            logic signed [8:0]  ar  [NP];
-            (* use_dsp = "yes" *) logic signed [15:0] m0 [NP];
-            (* use_dsp = "yes" *) logic signed [15:0] m1 [NP];
+            logic        [7:0]  ar  [NP];
+            logic signed [15:0] m0 [NP];
+            logic signed [15:0] m1 [NP];
             for (i = 0; i < NP; i++) begin : g_mul
                 if (i < N) begin : g_term
                     always_ff @(posedge clk) begin
                         w0r[i] <= w0[i*8 +: 8];
                         w1r[i] <= w1[i*8 +: 8];
-                        ar[i]  <= {1'b0, a[i*8 +: 8]};
-                        m0[i]  <= w0r[i] * ar[i];
-                        m1[i]  <= w1r[i] * ar[i];
+                        ar[i]  <= a[i*8 +: 8];
                     end
+                    mul_s8u8 #(.USE_DSP(PACK != 2)) u_m0 (.clk(clk), .w(w0r[i]), .a(ar[i]), .p(m0[i]));
+                    mul_s8u8 #(.USE_DSP(PACK != 2)) u_m1 (.clk(clk), .w(w1r[i]), .a(ar[i]), .p(m1[i]));
                 end else begin : g_pad
                     always_ff @(posedge clk) begin
                         m0[i] <= '0;
