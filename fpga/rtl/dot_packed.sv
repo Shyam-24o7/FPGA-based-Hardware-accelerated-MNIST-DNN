@@ -81,14 +81,31 @@ module dot_packed #(
                     always_ff @(posedge clk) m[i] <= '0;
                 end
             end
-            // Systolic cascade per chunk, then split H and L.
+            // Systolic cascade per chunk, then split H and L. A partial last
+            // chunk (conv1: 9 terms) chains only its L real terms in DSPs and
+            // pads the remaining CHUNK-L stages with plain registers: same
+            // latency, no DSP slices spent adding zero.
             for (c = 0; c < NC; c++) begin : g_chunk
-                (* use_dsp = "yes" *) logic signed [PW-1:0] p [CHUNK];
+                localparam int L = (N - c*CHUNK < CHUNK) ? N - c*CHUNK : CHUNK;
+                (* use_dsp = "yes" *) logic signed [PW-1:0] p [L];
+                logic signed [PW-1:0] sum;
                 always_ff @(posedge clk) begin
                     p[0] <= m[c*CHUNK];
-                    for (int k = 1; k < CHUNK; k++) p[k] <= p[k-1] + m[c*CHUNK + k];
-                    lo_c[c*CW +: CW] <= CW'($signed(p[CHUNK-1][LW-1:0]));
-                    hi_c[c*CW +: CW] <= CW'($signed(p[CHUNK-1][PW-1:LW]) + $signed({1'b0, p[CHUNK-1][LW-1]}));
+                    for (int k = 1; k < L; k++) p[k] <= p[k-1] + m[c*CHUNK + k];
+                end
+                if (L < CHUNK) begin : g_pad
+                    logic signed [PW-1:0] dly [CHUNK-L];
+                    always_ff @(posedge clk) begin
+                        dly[0] <= p[L-1];
+                        for (int k = 1; k < CHUNK - L; k++) dly[k] <= dly[k-1];
+                    end
+                    assign sum = dly[CHUNK-L-1];
+                end else begin : g_full
+                    assign sum = p[L-1];
+                end
+                always_ff @(posedge clk) begin
+                    lo_c[c*CW +: CW] <= CW'($signed(sum[LW-1:0]));
+                    hi_c[c*CW +: CW] <= CW'($signed(sum[PW-1:LW]) + $signed({1'b0, sum[LW-1]}));
                 end
             end
         end else begin : g_nopack
