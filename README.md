@@ -284,8 +284,7 @@ at once, one per layer.
 | CNN fc1 | fc_layer 16×16 | 256 | 392 | 128 / 256 |
 | CNN fc2 | fc_layer 16×10 | 160 | 4 | 80 / 160 |
 
-The DSP column counts multiply DSPs only. Each requantizer lane adds about 2 more
-(a 32×16 multiply). With requantizers included, v2 needs about **560 DSPs (DNN)** and
+The DSP column counts multiply DSPs only. Each requantizer lane adds one more (§4.4). With requantizers included, v2 needs about **560 DSPs (DNN)** and
 **about 940 DSPs (CNN)** out of 1 248 on the XCK26.
 
 **Without DSP packing, the v2 CNN would need about 1 790 DSPs and would not fit at
@@ -341,7 +340,9 @@ for g in 0 .. N/P_OUT-1:            # one group of P_OUT output neurons
 * **Back-pressure by credits:** results go into a 4-entry FIFO. A new group may start
   only if `fifo_count + groups_in_flight < 4`, so a slow consumer stalls the engine
   instead of losing data.
-* **Pipeline:** issue → BRAM read (1) → `dot_packed` (3) → accumulate (1) → `requant` (3) → FIFO.
+* **Pipeline:** issue → BRAM read (1) → `dot_packed` (12, systolic, §4.4) → accumulate (1)
+  → `requant` (3) → FIFO. The stage indices and the credit depth are derived from the
+  `dot_packed` latency, so changing it cannot misalign the bias read.
 
 **Measured:** DNN fc1 issues a MAC beat in **97.7 %** of all cycles across a 32-image run
 (392 of the 401 cycles per image; it was 99.1 % in v1).
@@ -371,9 +372,28 @@ H = P[47:18] + P[17]        # P[17] = borrow when L is negative
 7-bit and chunks are 8 terms long. `PACK=0` builds two plain multipliers instead (the
 ablation).
 
-**Verified by** `tb_dot_packed.sv`: 20 000 vectors of 144 terms, including the
-worst-case corners (all weights ±127 with all activations 127). Zero errors. Both
-network tops are also bit-exact with `PACK=1` and with `PACK=0`.
+**Systolic chunk sums.** Each 8-term chunk is a chain of 8 DSP48E2s, and slice *k* adds
+its product to the partial sum of slices 0..*k*−1 through the dedicated cascade
+(`PCIN + M`). The first version summed the chain within one cycle, 8 DSPs deep, which
+limited the clock to about 114 MHz ([§4.10](#410-vivado-implementation-results)). Now
+every slice registers its result (P register), so no path crosses more than one DSP per
+cycle. A registered chain needs skewed operands: term *i* must arrive *i* mod 8 cycles
+after term 0. `term_skew` does this once per shared operand, as SRL delay lines in LUTs:
+the weight word once per layer (shared by every image lane), and each lane's activations
+once (shared by every output pair). The chunk results go through a registered adder tree,
+with a second register level above 4 chunks (conv2 has 18). Latency is 12 cycles (13 for
+conv2), against 3 before. That adds 27 cycles (DNN) and 37 (CNN) to the end-to-end latency
+and leaves throughput unchanged.
+
+**Verified by** `tb_dot_packed.sv`: 20 000 vectors of 144 terms through `term_skew` and
+`dot_packed`, including the worst-case corners (all weights ±127 with all activations 127).
+Zero errors. Both network tops are also bit-exact with `PACK=1` and with `PACK=0`.
+
+**Requantization in one DSP.** `requant` multiplies a 27-bit accumulator by the 15-bit `M`
+and adds the rounding constant on the C port, one `A·B+C` per lane. The first version used
+a full 32×16 multiply, which took three DSPs per lane. 27 bits is exact: `export.py`
+checks that every layer's worst-case accumulator, `max(Σ|w|·127 + |b|)`, is below 2^26
+(the largest is CNN fc1, at 2^23.4).
 
 ### 4.5 Convolution engine (`conv3x3_layer.sv`): streaming im2col
 
@@ -491,6 +511,44 @@ CNN DSPs by layer: conv1 144, conv2 600, fc1 176, fc2 80.
 * **Power (DNN, vectorless estimate):** 1.59 W total on-chip, of which 1.29 W is dynamic,
   at 200 MHz. That is about 3.2 µJ per image at 498 k img/s, against the GPU's 2.5 µJ at
   batch 4096. It is an estimate at a clock not yet met; the board measurement will replace it.
+
+### 4.11 Throughput design point: image lanes
+
+The v2 designs minimize latency: one image per layer engine at a time. The GPU wins
+throughput because it works on thousands of images at once. The FPGA counterpart is
+**image lanes**: every layer takes a parameter `B` and processes B images in lockstep.
+
+* **Weights are read once and used B times.** Each weight word from BRAM is broadcast to
+  B copies of the dot-product lanes, which is the hardware version of batching. Weights
+  are the expensive operand (fc1 alone is 196 KiB), so only the cheap parts are
+  replicated: activations, dot products, accumulators and requantizers.
+* **The control is shared.** FSMs, credit counters, line-buffer addressing and weight
+  addresses exist once; only the data paths are B wide. Every stream beat carries lane *b*
+  in its *b*-th slice. Max pooling is per byte, so a B-lane pool is just a pool over B·C
+  channels.
+* **Latency is unchanged, and throughput scales with B.** `B = 1` is the latency design,
+  cycle for cycle.
+* **The design points live in `hw_config.json`.** `dnn`/`cnn` are the latency points,
+  `dnn_tp`/`cnn_tp` the throughput points, each with its own B and per-layer
+  parallelism. `export.py` writes each point's weight layout plus `<design>_params.svh`
+  with the matching top-level parameters, which the testbench (`-DTP`) and the
+  synthesis wrapper include.
+
+**Simulated throughput** (XSim, bit-exact vs `golden.py`, cycles per image at steady state):
+
+| Design | B | DNN cycles/image | CNN cycles/image |
+|---|---|---|---|
+| latency point | 1 | 402 | 918 |
+| same parallelism | 2 | 205 | 466 |
+| same parallelism (with stalls) | 4 | 109 | 241 |
+| `*_tp` (provisional sizing, with stalls) | 3 | 149 | 623 |
+
+B = 4 at the latency point's parallelism is not a real design: it would need 4× the
+multiply DSPs. The `*_tp` points are sized to fit the 1 248 DSPs of the XCK26 by
+narrowing the layers that had slack: the last layers use 2 output lanes instead of 10
+(CNN fc2 used to be busy 0.4 % of the time on 80 DSPs), DNN fc2 uses 8 instead of 16, and
+the CNN convolutions are narrower per lane. Their synthesis results, and the rebalanced
+CNN point, are pending.
 
 ---
 
@@ -793,6 +851,8 @@ python export.py           # fpga/mem/*.mem, gpu/data/*.bin, test vectors
 fpga/sim/run_sim.sh dnn 32                # bit-exact system test, prints perf counters
 fpga/sim/run_sim.sh cnn 32 -DSTALL        # with random stalls / back-pressure
 fpga/sim/run_sim.sh cnn 16 -DPACK=0       # unpacked-DSP ablation
+fpga/sim/run_sim.sh dnn 32 -DB=4          # 4 image lanes at the latency point's parallelism
+fpga/sim/run_sim.sh cnn 30 -DTP -DSTALL   # throughput design point (B=3: images % 3 == 0)
 cd fpga && verilator --binary --timing -Wno-fatal -Wno-WIDTH --top-module tb_dot_packed \
     -Mdir sim/build_dot rtl/adder_tree.sv rtl/dot_packed.sv tb/tb_dot_packed.sv && sim/build_dot/Vtb_dot_packed
 ```
