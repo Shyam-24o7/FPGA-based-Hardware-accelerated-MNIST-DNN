@@ -25,17 +25,24 @@ every CUDA kernel must equal the Python reference model (`model/golden.py`).
 
 > Status (Oct 2026)
 > * Models trained and quantized: **done**.
-> * FPGA RTL: **done, bit-exact in simulation** (Verilator; 32 test images per network,
->   with and without random stalls and back-pressure).
-> * CUDA: **written, not yet built or run**. It is to be built and run on the RTX 4060
->   laptop, and its results will be filled into the tables below.
-> * CPU INT8 baseline: **done, bit-exact on all 10 000 images** (AVX2 path verified).
->   The laptop and KV260-ARM runs are still to be done.
-> * Vivado synthesis, timing and power, and the KV260 board run: **pending** (see
->   [Roadmap](#roadmap)).
+> * FPGA RTL: **done, bit-exact in simulation** (Verilator and Vivado XSim; 32 test
+>   images per network, with and without random stalls and back-pressure).
+> * CUDA: **done, measured on the RTX 4060 Laptop**. All 16 configurations are bit-exact
+>   on all 10 000 test images.
+> * CPU INT8 and PyTorch baselines: **measured on the laptop** (Ryzen 7 7435HS); the CPU
+>   INT8 code is bit-exact on all 10 000 images. The KV260-ARM run is still to be done.
+> * Vivado 2026.1 for the XCK26: **DNN placed and routed, CNN synthesized**
+>   ([§4.10](#410-vivado-implementation-results)). **Timing does not close at 200 MHz yet**
+>   (DNN: about 114 MHz); the fix, pipelining the DSP cascade, is in progress.
+> * KV260 board run: **pending** (see [Roadmap](#roadmap)).
 >
 > All FPGA throughput and latency figures below are cycle-accurate simulation numbers
-> at an *assumed* 200 MHz clock, not yet confirmed by timing closure.
+> at an *assumed* 200 MHz clock. Until timing closes, the FPGA microsecond figures are
+> targets, not measurements; the cycle counts are exact.
+>
+> All laptop numbers are the per-row median of three runs (`results/repeat.py`) on AC
+> power. Batch-1 GPU timings and multithreaded CPU timings vary by up to 2–3× between
+> runs on this laptop; large-batch GPU timings are stable.
 
 ---
 
@@ -79,39 +86,61 @@ This is design point **v2**, after the parallelism and pipelining exploration in
 (v1) reached 9.9 µs / 126 k img/s (DNN) and 11.5 µs / 117 k img/s (CNN). Raw logs:
 `results/fpga/`.
 
-### Speedup over baselines (batch-1 latency)
+### All platforms (laptop: Ryzen 7 7435HS + RTX 4060 Laptop GPU)
 
-A provisional run on the cloud CI container (Intel Xeon @ 2.1 GHz, AVX2), used to
-verify the baselines. The real laptop numbers come from `results/compare.py` after
-the laptop run.
+Median of three runs. "Latency" is one image at batch 1 with the input already in
+memory; "throughput" is the best batch size for that implementation. FPGA = KV260 RTL
+simulation at an assumed 200 MHz (see the status note above).
 
-| Batch-1 latency | DNN | FPGA speedup | CNN | FPGA speedup |
+| | DNN latency | DNN throughput | CNN latency | CNN throughput |
 |---|---|---|---|---|
-| CPU INT8 naive, 1 thread | 32.1 µs | **9.8×** | 512 µs | **72×** |
-| CPU INT8 optimized (AVX2, best = 1 thread) | 6.0 µs | **1.8×** | 151 µs | **21×** |
-| FPGA v2 (sim, 200 MHz) | 3.29 µs | — | 7.11 µs | — |
+| CPU INT8 naive, 1 thread (GCC -O3) | 26.9 µs | 37 k img/s | 2 251 µs | 491 img/s |
+| CPU INT8 optimized (AVX2 + threads) | 13.3 µs | 316 k img/s | 318 µs | 23.4 k img/s |
+| PyTorch FP32, CPU | 169 µs | 176 k img/s | 818 µs | 6.6 k img/s |
+| PyTorch FP32, GPU | 832 µs | 6.15 M img/s | 1 740 µs | 406 k img/s |
+| CUDA INT8, naive kernels | 116 µs | 503 k img/s | 271 µs | 167 k img/s |
+| **CUDA INT8, optimized** (CUDA Graph at batch 1) | 31.0 µs | **24.3 M img/s** | 25.0 µs | **3.95 M img/s** |
+| **FPGA v2** (sim, 200 MHz) | **3.29 µs** | 498 k img/s | **7.11 µs** | 218 k img/s |
 
-| Peak throughput | DNN | FPGA speedup | CNN | FPGA speedup |
+**FPGA batch-1 latency speedup** (each "A / B" pair is DNN / CNN):
+
+| vs | CPU naive | CPU AVX2 | PyTorch CPU | PyTorch GPU | CUDA optimized |
+|---|---|---|---|---|---|
+| FPGA v2 | 8.2× / 317× | 4.0× / 45× | 51× / 115× | 253× / 245× | 9.4× / 3.5× |
+
+**Optimized CUDA vs PyTorch on the same GPU:** 27× / 70× lower batch-1 latency and
+4.0× / 9.7× higher throughput. **CUDA vs FPGA throughput:** the GPU is 49× / 18× higher.
+
+**Observations:**
+1. **Latency vs throughput is the central trade-off.** The FPGA streams one image
+   through dedicated per-layer engines with no launch overhead, so it wins batch-1
+   latency against every implementation. The GPU needs thousands of images in flight
+   to fill its SMs, so it wins throughput by an order of magnitude.
+2. **Framework overhead dominates batch-1 GPU latency.** Eager PyTorch takes 832 µs
+   for a 235 k-MAC network, slower than one CPU core; hand-written kernels plus CUDA
+   Graphs bring that to 31 µs.
+3. **The CNN is where the FPGA shines against CPUs.** Its fully streaming conv→pool
+   pipeline gives 45× lower latency than an AVX2 core. The small, memory-bound DNN gives
+   only 4×: one AVX2 core already does 32 INT8 MACs per instruction.
+4. **Multithreading hurts CPU latency at batch 1** (13 µs → over 1 ms for the DNN).
+   Waking worker threads costs more than the work per layer, so threads only help
+   throughput; the tables quote the best thread count per column.
+5. **The "naive" CPU baseline depends on the compiler.** GCC -O3 auto-vectorizes the
+   naive loops (26.9 µs for the DNN); MSVC /O2 does not (195 µs). All CPU numbers use
+   GCC, the same compiler as the cloud run and the KV260 build.
+
+### GPU energy (NVML board power)
+
+| | Batch | Power | Throughput | Energy / image |
 |---|---|---|---|---|
-| CPU INT8 optimized, 4 threads | 371 k img/s | **1.3×** | 18.1 k img/s | **12×** |
-| FPGA v2 (sim) | 498 k img/s | — | 218 k img/s | — |
+| DNN | 1 | 33.6 W | 39.7 k img/s | 878 µJ |
+| DNN | 4096 | 52.5 W | 20.7 M img/s | **2.5 µJ** |
+| CNN | 1 | 41.2 W | 35.3 k img/s | 1 167 µJ |
+| CNN | 4096 | 59.2 W | 3.92 M img/s | **15.2 µJ** |
 
-**Observations so far:**
-1. **The CNN is where the FPGA shines.** Its 1 064 parallel MAC lanes and fully
-   streaming conv→pool pipeline give 21× lower latency than one AVX2 core.
-2. **The DNN is memory-bound and small.** One AVX2 core already does 32 INT8 MACs per
-   instruction at about 3 GHz. The FPGA only won once fc1 got 512 MACs/cycle (v2).
-   With v1 (128 MACs/cycle), the CPU was faster.
-3. **Multithreading hurts CPU latency at batch 1** (6 µs → 129 µs for the DNN). Waking
-   worker threads costs more than the work per layer. Threads only help throughput,
-   which is why the table quotes the best thread count per column.
-
-### GPU (RTX 4060 Laptop): *to be measured*
-
-`gpu/bench` writes `results/gpu/{correctness,ladder,sweep,energy}.csv`. The tables in
-[§5](#5-cuda-implementation-in-detail) and [§7](#7-comparative-study-methodology) get
-filled in from those files, and `results/compare.py` adds the GPU rows to the speedup
-tables (naive CUDA, optimized CUDA, PyTorch GPU).
+The FPGA side has only a Vivado vectorless estimate so far (DNN: 1.59 W total on-chip
+at 200 MHz, [§4.10](#410-vivado-implementation-results)); a board measurement is on the
+roadmap.
 
 ---
 
@@ -261,7 +290,8 @@ The DSP column counts multiply DSPs only. Each requantizer lane adds about 2 mor
 
 **Without DSP packing, the v2 CNN would need about 1 790 DSPs and would not fit at
 all.** Packing is what makes this level of parallelism possible. These are design-level
-counts; the real figures will come from the Vivado utilization report (Roadmap).
+counts. Vivado's real figures are 609 (DNN) and 1 001 (CNN) DSPs, higher mainly because
+each requantizer takes 3 DSPs ([§4.10](#410-vivado-implementation-results)).
 
 **Pipeline balancing:** the slowest layer sets the throughput, so parallelism goes where
 the cycles are.
@@ -435,6 +465,33 @@ What each step taught:
   MAC utilization is 98 % of what this architecture allows. The next level would be
   pixel parallelism (two windows per cycle), at about 2× the conv1 DSPs.
 
+### 4.10 Vivado implementation results
+
+Vivado 2026.1, part `xck26-sfvc784-2LV-c` (KV260), out-of-context, 200 MHz clock
+constraint. The DNN is placed and routed; the CNN numbers are post-synthesis.
+
+| | DSP48E2 | CLB LUTs | Flip-flops | BRAM tiles | URAM | WNS at 200 MHz |
+|---|---|---|---|---|---|---|
+| DNN v2 (post-route) | 609 (48.8 %) | 10 863 (9.3 %) | 9 814 (4.2 %) | 85.5 (59 %) | 0 | **−3.78 ns** |
+| CNN v2 (post-synthesis) | 1 001 (80.2 %) | 17 641 (15.1 %) | 16 385 (7.0 %) | 28.5 (20 %) | 0 | pending |
+
+CNN DSPs by layer: conv1 144, conv2 600, fc1 176, fc2 80.
+
+**What the numbers show:**
+* **Timing fails at 200 MHz.** The worst DNN path is −3.78 ns (an 8.8 ns path, so about
+  114 MHz). It runs from one DSP inside `dot_packed` through 8 cascaded DSP48E2 slices
+  (19 logic levels) in a single cycle. Vivado mapped each 8-term chunk sum onto the DSPs'
+  cascade adders (`PCIN + A*B`), which costs no LUTs, but without a pipeline register
+  between the slices. The fix is a systolic chain: register every slice and skew the
+  inputs. That adds about 10 cycles of latency per layer and removes the long path.
+* **Requantization costs 3 DSPs per lane.** A 32×16 multiply splits over two cascaded
+  DSPs, and the rounding add takes a third: 144 of the DNN's 609 DSPs. Because every
+  layer's accumulator stays below 2^24, one A·B+C DSP per lane is exact.
+* **LUTs are almost unused** (9–15 %). The designs are DSP-bound: the CNN is at 80 %.
+* **Power (DNN, vectorless estimate):** 1.59 W total on-chip, of which 1.29 W is dynamic,
+  at 200 MHz. That is about 3.2 µJ per image at 498 k img/s, against the GPU's 2.5 µJ at
+  batch 4096. It is an estimate at a clock not yet met; the board measurement will replace it.
+
 ---
 
 ## 5. CUDA implementation in detail
@@ -572,25 +629,43 @@ of fusion.
 | 3 | end-to-end ms/batch and img/s for every config, B ∈ {1…8192}; CUDA Graph rows; batch-1 including copies | `sweep.csv` |
 | 4 | NVML average board power → J/image at B=1 and B=4096 | `energy.csv` |
 
-**GEMM ladder, DNN fc1 (M=4096, K=784, N=256)**: *fill from `ladder.csv`*
+Measured on the RTX 4060 Laptop GPU, median of three runs (`results/gpu/ladder.csv`).
+The Nsight Compute column is still to be filled (Roadmap).
+
+**GEMM ladder, DNN fc1 (M=4096, K=784, N=256)**
 
 | Variant | Time (ms) | GOP/s | Speedup | Key Nsight metric |
 |---|---|---|---|---|
-| v0 naive | | | 1× | sectors/request ≈ |
-| v1 coalesced | | | | |
-| v2 smem tiled | | | | |
-| v3 register blocked | | | | |
-| v4 dp4a + int4 | | | | bank conflicts ≈ |
-| v4 unfused epilogue | | | | |
+| v0 naive | 5.738 | 287 | 1× | |
+| v1 coalesced | 1.669 | 985 | 3.4× | |
+| v2 smem tiled | 1.340 | 1 227 | 4.3× | |
+| v3 register blocked | 0.501 | 3 281 | 11.5× | |
+| **v4 dp4a + int4** | **0.142** | **11 617** | **40.5×** | |
+| v4 unfused epilogue | 0.158 | 10 405 | 36.3× | |
+| warp GEMV (batch-1 kernel) | 1.031 | 1 595 | 5.6× | |
 
-**CNN conv2 + pool (batch 4096)**: *fill from `ladder.csv`*
+Each step pays off as expected. The largest single jump is `__dp4a` with 16-byte loads
+(3.5× over register blocking), and fusing the epilogue is worth 12 % over writing INT32
+and requantizing in a second kernel. The warp GEMV is slow at batch 4096 by design: it is
+the batch-1 kernel.
 
-| Variant | Time (ms) | Speedup |
-|---|---|---|
-| naive + pool | | 1× |
-| im2col + v1/v2/v3/v4 + pool | | |
-| im2col + v4, unfused | | |
-| fused conv+pool | | |
+**CNN conv layers + pool (batch 4096)**
+
+| Variant | conv1 (ms) | Speedup | conv2 (ms) | Speedup |
+|---|---|---|---|---|
+| naive + pool | 4.737 | 1× | 17.081 | 1× |
+| im2col + v1 coalesced + pool | 6.546 | 0.72× | 11.473 | 1.5× |
+| im2col + v2 smem tiled + pool | 9.225 | 0.51× | 11.037 | 1.5× |
+| im2col + v3 register blocked + pool | 4.565 | 1.0× | 8.296 | 2.1× |
+| im2col + v4 dp4a + pool | 4.433 | 1.07× | 5.352 | 3.2× |
+| im2col + v4, unfused | 5.065 | 0.93× | 5.807 | 2.9× |
+| **fused conv+pool** | **0.371** | **12.8×** | **0.502** | **34.0×** |
+
+**im2col does not pay for conv1.** With one input channel, every 3×3 patch is 9 bytes
+padded to 16, and the output has only 16 channels, so the 64×64 GEMM tiles are 75 %
+empty. Materializing the patch matrix costs more than the GEMM saves. Only the fused
+kernel, which never leaves shared memory, helps (12.8×). On conv2 (144-term patches) the
+GEMM ladder works as on fc1, and fusion adds another 10.6× on top of the best GEMM.
 
 ### 5.5 Energy measurement
 
@@ -600,6 +675,10 @@ expose power through NVML. In that case, run the sweep while logging
 `nvidia-smi --query-gpu=power.draw --format=csv -lms 100` in a second terminal, and
 divide the average power by the measured images/s. The FPGA side uses the Vivado
 post-implementation power report (later, a board measurement).
+
+On the RTX 4060 Laptop, NVML works. At batch 4096 the GPU draws 52.5 W (DNN) and
+59.2 W (CNN), or 2.5 µJ and 15.2 µJ per image. At batch 1 it still draws 34–41 W while
+doing almost no work, so each image costs about 0.9–1.2 mJ.
 
 ### 5.6 Baselines: CPU and PyTorch
 
@@ -681,16 +760,16 @@ CUDA ladder. It also writes `results/summary.md`.
 **Expected shape of the result:** the FPGA should win at batch-1 latency and in energy
 per image. The GPU should win by a wide margin in throughput at large batch, where
 thousands of INT8 lanes run at about 2 GHz against the FPGA's ~1 700 (CNN) MAC lanes at
-200 MHz. These are expectations, not results; the table below is filled only from
-measurements.
+200 MHz. The measurements so far confirm the latency and throughput parts; the energy
+comparison needs the FPGA board measurement.
 
 | | CPU naive | CPU optimized | KV260 ARM | PyTorch CPU | PyTorch GPU | CUDA naive | CUDA optimized | FPGA KV260 |
 |---|---|---|---|---|---|---|---|---|
-| DNN latency, batch 1 | | | | | | | | 3.29 µs (sim) |
-| CNN latency, batch 1 | | | | | | | | 7.11 µs (sim) |
-| DNN throughput | | | | | | | | 498 k img/s (sim) |
-| CNN throughput | | | | | | | | 218 k img/s (sim) |
-| Energy / image | | | | | | | | pending (Vivado power) |
+| DNN latency, batch 1 | 26.9 µs | 13.3 µs | pending | 169 µs | 832 µs | 116 µs | 31.0 µs | 3.29 µs (sim) |
+| CNN latency, batch 1 | 2 251 µs | 318 µs | pending | 818 µs | 1 740 µs | 271 µs | 25.0 µs | 7.11 µs (sim) |
+| DNN throughput | 37 k/s | 316 k/s | pending | 176 k/s | 6.15 M/s | 503 k/s | 24.3 M/s | 498 k/s (sim) |
+| CNN throughput | 491 /s | 23.4 k/s | pending | 6.6 k/s | 406 k/s | 167 k/s | 3.95 M/s | 218 k/s (sim) |
+| Energy / image (DNN) | | | | | | | 2.5 µJ (b4096) | ~3.2 µJ (Vivado estimate) |
 
 `python results/compare.py` fills this from the CSVs, with the speedup of every row
 relative to CPU naive, CPU optimized and PyTorch CPU.
@@ -717,10 +796,17 @@ fpga/sim/run_sim.sh cnn 16 -DPACK=0       # unpacked-DSP ablation
 cd fpga && verilator --binary --timing -Wno-fatal -Wno-WIDTH --top-module tb_dot_packed \
     -Mdir sim/build_dot rtl/adder_tree.sv rtl/dot_packed.sv tb/tb_dot_packed.sv && sim/build_dot/Vtb_dot_packed
 ```
-The RTL also runs in Vivado XSim: add `fpga/rtl/*.sv` and `fpga/tb/tb_top.sv`, and set
-the simulation working directory to `fpga/` so `mem/` resolves.
+The RTL also runs in Vivado XSim, which is how it is verified on Windows. It gives the
+same cycle counts as Verilator. Run from `fpga/`, so that `mem/` resolves:
+```bat
+rem after <Vivado>\settings64.bat; defines go in an options file because
+rem cmd.exe splits "-d N_IMG=32" at the '='
+echo -sv -d N_IMG=32 -d CNN > sim.prj
+dir /b /s rtl\*.sv tb\tb_top.sv >> sim.prj
+xvlog -f sim.prj && xelab -O3 tb_top -s tb && xsim tb -R
+```
 
-### 8.3 GPU (RTX 4060 laptop; CUDA Toolkit ≥ 12, CMake ≥ 3.24)
+### 8.3 GPU (RTX 4060 laptop; CUDA Toolkit ≥ 11.8, CMake ≥ 3.24)
 ```bash
 cd gpu
 cmake -B build -DCMAKE_BUILD_TYPE=Release        # Windows: add -G "Visual Studio 17 2022"
@@ -731,40 +817,66 @@ python profile_ncu.py                            # Nsight Compute (Administrator
 ```
 Run `model/export.py` first: it creates `gpu/data/`.
 
+**Windows notes (as measured).** CUDA 11.8 supports sm_89 but officially predates MSVC
+19.40+. With a newer Visual Studio 2022, build from a "x64 Native Tools" prompt (or after
+`vcvars64.bat`) with Ninja and allow the newer host compiler:
+```bat
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+      -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+cmake --build build
+```
+CUDA 12.4 or newer needs neither flag.
+
+**Run on AC power, with nothing else running.** On battery, the laptop caps CPU clocks
+and GPU power, and the large-batch GPU numbers drop by about 1.6×. For the published
+tables, take the median of three runs:
+```bash
+python results/repeat.py --runs 3 --out results/gpu -- gpu/build/bench.exe --data gpu/data
+```
+
 ### 8.4 Baselines and the speedup tables
 ```bash
-# CPU INT8 baseline (laptop: x86/AVX2)
+# CPU INT8 baseline (laptop: x86/AVX2). Use GCC (MinGW-w64 on Windows), not MSVC:
+# MSVC does not auto-vectorize the naive loops, which inflates "speedup vs naive" ~7x.
 cd baselines/cpu_int8
-cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ && cmake --build build
 mkdir -p ../../results/cpu
-./build/cpu_infer --data ../../gpu/data --out ../../results/cpu   # Windows: build\Release\cpu_infer.exe
+./build/cpu_infer --data ../../gpu/data --out ../../results/cpu
 
 # Same program on the KV260 (Ubuntu on the board, Cortex-A53/NEON)
 g++ -O3 -mcpu=cortex-a53 -std=c++17 -pthread cpu_infer.cpp -o cpu_infer
 mkdir -p ../../results/cpu_arm && ./cpu_infer --data ../../gpu/data --out ../../results/cpu_arm
 
-# PyTorch FP32 baseline (CPU + CUDA if available)
+# PyTorch FP32 baseline (CPU + CUDA if available). Needs a CUDA build of torch, e.g.
+# pip install torch --index-url https://download.pytorch.org/whl/cu130
+# (with PyPI as an extra index, pip may silently pick the newer CPU-only wheel)
 python baselines/pytorch_bench.py
 
 # All tables
 python results/compare.py          # prints markdown, writes results/summary.md
 ```
+Each benchmark accepts `--out`, so any of them can be wrapped in
+`results/repeat.py --runs 3 --out <dir> -- <command>` to record the per-row median.
 
 ---
 
 <a name="roadmap"></a>
 ## 9. Roadmap and known limitations
 
-* [ ] **Build and run the CUDA bench on the RTX 4060.** The code has not been compiled
-  yet; fix anything the compiler finds, then fill §5.4 and §7 from the CSVs.
-* [ ] **Baselines on the real machines:** `cpu_infer` + `pytorch_bench.py` on the laptop,
-  `cpu_infer` on the KV260's ARM cores, then `compare.py` for the final speedup tables.
-* [ ] **Nsight Compute profiles** for each ladder step (`profile_ncu.py`), with the key
-  metric added to each row.
-* [ ] **Vivado synthesis for XCK26:** check that each `dot_packed` packed product maps
-  to one DSP48E2, close timing (200 MHz target; the conv2 144-term adder tree is the
-  likely critical path and may need one more pipeline stage), and record utilization
-  and power.
+* [x] **Build and run the CUDA bench on the RTX 4060.** Two build fixes were needed (CUDA
+  architecture default, CUDA 11.8 graph API); all configurations are bit-exact.
+* [x] **Laptop baselines:** `cpu_infer` and `pytorch_bench.py`, median of three runs.
+* [ ] **KV260 ARM baseline:** `cpu_infer` on the board's Cortex-A53 cores.
+* [ ] **Nsight Compute profiles** for each ladder step (`profile_ncu.py`, needs an
+  Administrator terminal on Windows), with the key metric added to each row.
+* [x] **Vivado synthesis for XCK26:** each packed product maps to one DSP48E2 and the
+  chunk sums map to the DSP cascade ([§4.10](#410-vivado-implementation-results)).
+* [ ] **Close timing at 200 MHz:** pipeline the 8-DSP cascade inside `dot_packed`
+  (systolic chain with skewed inputs) and, if needed, the 144-term conv2 adder tree.
+* [ ] **Requantize with one DSP per lane** instead of three (exact, since every
+  accumulator is below 2^24).
+* [ ] **Throughput design point:** process several images in lockstep so each weight
+  read serves all of them, sized to the KV260's DSPs.
 * [ ] **KV260 deployment:** AXI4-Lite registers (start, num_images, counters) plus an
   AXI4-Stream image input and result output, connected to an AXI DMA, driven from PYNQ
   on the Kria Ubuntu image. Then measure on-board latency and power.
