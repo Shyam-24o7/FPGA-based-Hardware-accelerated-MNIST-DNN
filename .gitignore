@@ -32,3 +32,12 @@ __pycache__/
 
 # MNIST download cache
 .mnist_cache/
+
+# Model pipeline
+model/data/
+gpu/data/
+gpu/build/
+
+# Verilator builds
+fpga/sim/build_*/
+fpga/sim/build_*.log

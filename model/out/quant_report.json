@@ -1,0 +1,27 @@
+{
+  "dnn": {
+    "fp32_test_acc": 0.9795,
+    "int8_test_acc": 0.9788,
+    "acc_drop_pct_points": 0.07000000000000339,
+    "fp32_param_bytes": 940584,
+    "int8_param_bytes": 237510,
+    "memory_reduction_pct": 74.74866678574162,
+    "activation_scales": {
+      "fc1": 0.05438720147440752,
+      "fc2": 0.08181359448770839
+    }
+  },
+  "cnn": {
+    "fp32_test_acc": 0.9899,
+    "int8_test_acc": 0.9895,
+    "acc_drop_pct_points": 0.039999999999995595,
+    "fp32_param_bytes": 423464,
+    "int8_param_bytes": 106598,
+    "memory_reduction_pct": 74.82713996939528,
+    "activation_scales": {
+      "conv1": 0.015594324727696696,
+      "conv2": 0.05763918208325003,
+      "fc1": 0.2581160838209738
+    }
+  }
+}

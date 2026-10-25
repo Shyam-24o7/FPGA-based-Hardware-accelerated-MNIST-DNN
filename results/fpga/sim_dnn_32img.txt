@@ -1,0 +1,10 @@
+------------------------------------------------------------
+dnn_top: 32 images, 0 mismatches (bit-exact vs golden.py)
+cycles total        : 50610
+latency (1st image) : 1971 cycles = 9.86 us @ 200 MHz
+throughput          : 1581.6 cycles/image = 126457 images/s @ 200 MHz
+layer 0: busy 50216 cycles, MAC issue 50176 cycles (99.1% utilisation)
+layer 1: busy 8480 cycles, MAC issue 8192 cycles (16.2% utilisation)
+layer 2: busy 704 cycles, MAC issue 512 cycles (1.0% utilisation)
+------------------------------------------------------------
+PASSED
