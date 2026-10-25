@@ -31,14 +31,14 @@ every CUDA kernel must equal the Python reference model (`model/golden.py`).
 >   on all 10 000 test images.
 > * CPU INT8 and PyTorch baselines: **measured on the laptop** (Ryzen 7 7435HS); the CPU
 >   INT8 code is bit-exact on all 10 000 images. The KV260-ARM run is still to be done.
-> * Vivado 2026.1 for the XCK26: **DNN placed and routed, CNN synthesized**
->   ([§4.10](#410-vivado-implementation-results)). **Timing does not close at 200 MHz yet**
->   (DNN: about 114 MHz); the fix, pipelining the DSP cascade, is in progress.
+> * Vivado 2026.1 for the XCK26: **all four design points placed, routed and closing
+>   timing at 200 MHz** (latency and throughput point per network,
+>   [§4.10](#410-vivado-implementation-results)).
 > * KV260 board run: **pending** (see [Roadmap](#roadmap)).
 >
-> All FPGA throughput and latency figures below are cycle-accurate simulation numbers
-> at an *assumed* 200 MHz clock. Until timing closes, the FPGA microsecond figures are
-> targets, not measurements; the cycle counts are exact.
+> FPGA throughput and latency are cycle-accurate simulation counts converted at the
+> 200 MHz clock that every design meets post-route. Power is Vivado's estimate until
+> the board measurement.
 >
 > All laptop numbers are the per-row median of three runs (`results/repeat.py`) on AC
 > power. Batch-1 GPU timings and multithreaded CPU timings vary by up to 2–3× between
@@ -74,23 +74,27 @@ every CUDA kernel must equal the Python reference model (`model/golden.py`).
 The INT8 size includes the INT32 biases and the per-channel multipliers. Source:
 `model/out/quant_report.json`.
 
-### FPGA (cycle-accurate RTL simulation, 200 MHz assumed)
+### FPGA (KV260, every design point closes timing at 200 MHz post-route)
 
-| Network | Latency (1 image) | Throughput | Bottleneck utilization | Bit-exact |
-|---|---|---|---|---|
-| DNN | 658 cycles = **3.29 µs** | 401 cycles/img = **498 k img/s** | fc1: 97.7 % | 32/32 |
-| CNN | 1 422 cycles = **7.11 µs** | 916 cycles/img = **218 k img/s** | conv1: 98 % of its 900-cycle bound | 32/32 |
+| Design point | Latency (1 image) | Throughput | DSP / LUT | Power (est.) | Bit-exact |
+|---|---|---|---|---|---|
+| DNN latency (B=1) | 687 cyc = **3.44 µs** | 402 cyc/img = 497 k img/s | 41 % / 11 % | 1.84 W | 32/32 |
+| DNN throughput (B=3) | 848 cyc = 4.24 µs | 146 cyc/img = **1.37 M img/s** | 90 % / 20 % | 3.03 W | 30/30 |
+| CNN latency (B=1) | 1 461 cyc = **7.30 µs** | 918 cyc/img = 218 k img/s | 72 % / 20 % | 2.13 W | 32/32 |
+| CNN throughput (B=4) | 3 526 cyc = 17.6 µs | 479 cyc/img = **418 k img/s** | 98 % / 79 % | 4.62 W | 32/32 |
 
-This is design point **v2**, after the parallelism and pipelining exploration in
-[§4.9](#49-design-space-exploration-parallelism-and-pipelining). The first design point
-(v1) reached 9.9 µs / 126 k img/s (DNN) and 11.5 µs / 117 k img/s (CNN). Raw logs:
-`results/fpga/`.
+The latency points are design v2 ([§4.9](#49-design-space-exploration-parallelism-and-pipelining))
+after timing closure: a systolic DSP cascade, a 1-DSP requantizer and a pipelined argmax
+([§4.4](#44-int8-dsp-packing-dot_packedsv-two-macs-per-dsp-slice), [§4.10](#410-vivado-implementation-results)).
+They cost 29 (DNN) and 39 (CNN) cycles of latency over the unpipelined v2. The throughput
+points process B images in lockstep ([§4.11](#411-throughput-design-point-image-lanes)).
+Raw logs and Vivado numbers: `results/fpga/`.
 
 ### All platforms (laptop: Ryzen 7 7435HS + RTX 4060 Laptop GPU)
 
 Median of three runs. "Latency" is one image at batch 1 with the input already in
-memory; "throughput" is the best batch size for that implementation. FPGA = KV260 RTL
-simulation at an assumed 200 MHz (see the status note above).
+memory; "throughput" is the best batch size for that implementation. FPGA = KV260 cycle
+counts at the 200 MHz every design meets post-route.
 
 | | DNN latency | DNN throughput | CNN latency | CNN throughput |
 |---|---|---|---|---|
@@ -100,27 +104,43 @@ simulation at an assumed 200 MHz (see the status note above).
 | PyTorch FP32, GPU | 832 µs | 6.15 M img/s | 1 740 µs | 406 k img/s |
 | CUDA INT8, naive kernels | 116 µs | 503 k img/s | 271 µs | 167 k img/s |
 | **CUDA INT8, optimized** (CUDA Graph at batch 1) | 31.0 µs | **24.3 M img/s** | 25.0 µs | **3.95 M img/s** |
-| **FPGA v2** (sim, 200 MHz) | **3.29 µs** | 498 k img/s | **7.11 µs** | 218 k img/s |
+| **FPGA latency point** (B=1) | **3.44 µs** | 497 k img/s | **7.30 µs** | 218 k img/s |
+| **FPGA throughput point** (B=3 / B=4) | 4.24 µs | **1.37 M img/s** | 17.6 µs | **418 k img/s** |
 
-**FPGA batch-1 latency speedup** (each "A / B" pair is DNN / CNN):
+**FPGA speedup** (each "A / B" pair is DNN / CNN; latency from the latency point,
+throughput from the throughput point):
 
-| vs | CPU naive | CPU AVX2 | PyTorch CPU | PyTorch GPU | CUDA optimized |
-|---|---|---|---|---|---|
-| FPGA v2 | 8.2× / 317× | 4.0× / 45× | 51× / 115× | 253× / 245× | 9.4× / 3.5× |
+| vs | CPU naive | CPU AVX2 | PyTorch CPU | PyTorch GPU | CUDA naive | CUDA optimized |
+|---|---|---|---|---|---|---|
+| Batch-1 latency | 7.8× / 308× | 3.9× / 44× | 49× / 112× | 242× / 238× | 34× / 37× | **9.0× / 3.4×** |
+| Throughput | 37× / 851× | 4.3× / 18× | 7.8× / 63× | 0.22× / 1.03× | 2.7× / 2.5× | 0.056× / 0.11× |
 
 **Optimized CUDA vs PyTorch on the same GPU:** 27× / 70× lower batch-1 latency and
-4.0× / 9.7× higher throughput. **CUDA vs FPGA throughput:** the GPU is 49× / 18× higher.
+4.0× / 9.7× higher throughput. **CUDA vs FPGA throughput:** the GPU is 17.8× / 9.5× higher
+than the throughput points (49× / 18× against the latency points).
+
+**Energy per image** (FPGA: Vivado estimate; GPU: NVML at batch 4096):
+
+| | DNN | CNN |
+|---|---|---|
+| CUDA optimized, RTX 4060 | 2.5 µJ (52.5 W) | 15.2 µJ (59.2 W) |
+| FPGA throughput point | **2.2 µJ** (3.0 W) | 11.1 µJ (4.6 W) |
+| FPGA latency point | 3.7 µJ (1.8 W) | **9.8 µJ** (2.1 W) |
+
+The FPGA draws 1/13 to 1/28 of the GPU's power and spends 1.15× (DNN) to 1.55× (CNN)
+less energy per image at its best design point.
 
 **Observations:**
 1. **Latency vs throughput is the central trade-off.** The FPGA streams one image
    through dedicated per-layer engines with no launch overhead, so it wins batch-1
    latency against every implementation. The GPU needs thousands of images in flight
-   to fill its SMs, so it wins throughput by an order of magnitude.
+   to fill its SMs, so it wins throughput by about an order of magnitude, even against
+   the FPGA throughput points that fill 90–98 % of the chip's DSPs.
 2. **Framework overhead dominates batch-1 GPU latency.** Eager PyTorch takes 832 µs
    for a 235 k-MAC network, slower than one CPU core; hand-written kernels plus CUDA
    Graphs bring that to 31 µs.
 3. **The CNN is where the FPGA shines against CPUs.** Its fully streaming conv→pool
-   pipeline gives 45× lower latency than an AVX2 core. The small, memory-bound DNN gives
+   pipeline gives 44× lower latency than an AVX2 core. The small, memory-bound DNN gives
    only 4×: one AVX2 core already does 32 INT8 MACs per instruction.
 4. **Multithreading hurts CPU latency at batch 1** (13 µs → over 1 ms for the DNN).
    Waking worker threads costs more than the work per layer, so threads only help
@@ -138,9 +158,9 @@ simulation at an assumed 200 MHz (see the status note above).
 | CNN | 1 | 41.2 W | 35.3 k img/s | 1 167 µJ |
 | CNN | 4096 | 59.2 W | 3.92 M img/s | **15.2 µJ** |
 
-The FPGA side has only a Vivado vectorless estimate so far (DNN: 1.59 W total on-chip
-at 200 MHz, [§4.10](#410-vivado-implementation-results)); a board measurement is on the
-roadmap.
+The FPGA side has Vivado vectorless estimates so far (1.8–4.6 W at 200 MHz, compared with
+the GPU in the energy table above and in [§4.10](#410-vivado-implementation-results)); a
+board measurement is on the roadmap.
 
 ---
 
@@ -488,29 +508,34 @@ What each step taught:
 ### 4.10 Vivado implementation results
 
 Vivado 2026.1, part `xck26-sfvc784-2LV-c` (KV260), out-of-context, 200 MHz clock
-constraint. The DNN is placed and routed; the CNN numbers are post-synthesis.
+constraint, placed and routed. Power is Vivado's vectorless estimate. Full table:
+`results/fpga/vivado_results.md`.
 
-| | DSP48E2 | CLB LUTs | Flip-flops | BRAM tiles | URAM | WNS at 200 MHz |
+| Design point | DSP48E2 | CLB LUTs | FFs | BRAM | WNS / WHS | Power |
 |---|---|---|---|---|---|---|
-| DNN v2 (post-route) | 609 (48.8 %) | 10 863 (9.3 %) | 9 814 (4.2 %) | 85.5 (59 %) | 0 | **−3.78 ns** |
-| CNN v2 (post-synthesis) | 1 001 (80.2 %) | 17 641 (15.1 %) | 16 385 (7.0 %) | 28.5 (20 %) | 0 | pending |
+| DNN latency (B=1) | 513 (41 %) | 13 090 (11 %) | 23 659 | 87.5 | **+0.173** / +0.025 ns | 1.84 W |
+| DNN throughput (B=3) | 1 129 (90 %) | 23 971 (20 %) | 25 765 | 81 | **+0.013** / +0.031 ns | 3.03 W |
+| CNN latency (B=1) | 897 (72 %) | 23 753 (20 %) | 33 284 | 30.5 | **+0.218** / +0.032 ns | 2.13 W |
+| CNN throughput (B=4) | 1 217 (98 %) | 92 753 (79 %) | 72 850 | 40 | **+0.063** / +0.034 ns | 4.62 W |
 
-CNN DSPs by layer: conv1 144, conv2 600, fc1 176, fc2 80.
+**How v2 got to 200 MHz.** As first written, the DNN closed at about 114 MHz (−3.78 ns),
+and the CNN was the same (−3.53 ns after synthesis). Three changes fixed it, each
+bit-exact and checked in simulation:
+1. **Systolic DSP cascade** ([§4.4](#44-int8-dsp-packing-dot_packedsv-two-macs-per-dsp-slice)).
+   Vivado had mapped each 8-term chunk onto the DSPs' cascade adders, but summed through
+   all 8 slices in one cycle (19 logic levels). Registering every slice and skewing the
+   operands removed that path for +9 cycles per layer.
+2. **Pipelined argmax.** With the DSPs fixed, the remaining failures (−1.55 ns on 4
+   endpoints) were ten sequential 32-bit compares in one cycle. A two-stage compare tree
+   fixed them for +2 cycles.
+3. **Fewer DSPs.** The requantizer used 3 DSPs per lane (a 32×16 multiply over two
+   DSPs, plus one for the rounding add); a 27-bit accumulator makes it one exact A·B+C.
+   conv1's 9-term dot products had built 7 zero-adding DSPs per output pair in their
+   partial second chunk, and now pad with registers. DNN: 609 → 513 DSPs. CNN: 1 001 → 897.
 
-**What the numbers show:**
-* **Timing fails at 200 MHz.** The worst DNN path is −3.78 ns (an 8.8 ns path, so about
-  114 MHz). It runs from one DSP inside `dot_packed` through 8 cascaded DSP48E2 slices
-  (19 logic levels) in a single cycle. Vivado mapped each 8-term chunk sum onto the DSPs'
-  cascade adders (`PCIN + A*B`), which costs no LUTs, but without a pipeline register
-  between the slices. The fix is a systolic chain: register every slice and skew the
-  inputs. That adds about 10 cycles of latency per layer and removes the long path.
-* **Requantization costs 3 DSPs per lane.** A 32×16 multiply splits over two cascaded
-  DSPs, and the rounding add takes a third: 144 of the DNN's 609 DSPs. Because every
-  layer's accumulator stays below 2^24, one A·B+C DSP per lane is exact.
-* **LUTs are almost unused** (9–15 %). The designs are DSP-bound: the CNN is at 80 %.
-* **Power (DNN, vectorless estimate):** 1.59 W total on-chip, of which 1.29 W is dynamic,
-  at 200 MHz. That is about 3.2 µJ per image at 498 k img/s, against the GPU's 2.5 µJ at
-  batch 4096. It is an estimate at a clock not yet met; the board measurement will replace it.
+Vivado's register merging also had to be switched off (`-keep_equivalent_registers`).
+It merged the identical per-dot-product operand registers into one high-fanout register
+that missed timing by 0.12 ns; kept separate, each sits in its DSP's input register.
 
 ### 4.11 Throughput design point: image lanes
 
@@ -534,21 +559,34 @@ throughput because it works on thousands of images at once. The FPGA counterpart
   with the matching top-level parameters, which the testbench (`-DTP`) and the
   synthesis wrapper include.
 
-**Simulated throughput** (XSim, bit-exact vs `golden.py`, cycles per image at steady state):
+* **LUT multipliers where DSPs are scarce.** A layer can build its multipliers from
+  LUTs instead of DSPs (`"mult": "lut"` in `hw_config.json`, `PACK = 2` in `dot_packed`).
 
-| Design | B | DNN cycles/image | CNN cycles/image |
-|---|---|---|---|
-| latency point | 1 | 402 | 918 |
-| same parallelism | 2 | 205 | 466 |
-| same parallelism (with stalls) | 4 | 109 | 241 |
-| `*_tp` (provisional sizing, with stalls) | 3 | 149 | 623 |
+**Sizing the throughput points.** Simply multiplying the latency design by B would need
+B× the multiply DSPs, so each point is rebalanced for the XCK26's 1 248 DSPs:
+* **DNN, B = 3:** fc1 keeps its 32 × 16 lanes per image. fc2 drops from 16 to 8 output
+  lanes and fc3 from 10 to 2, because both had slack (fc3 used to be busy 2 % of the
+  time on 80 DSPs). That gives 1 129 DSPs and 146 cycles per image, **2.75×** the latency
+  point.
+* **CNN, B = 4:** conv2 does 81 % of the CNN's MACs, so it gets the DSPs, 4 output lanes
+  per image. conv1, fc1 and fc2 multiply in LUTs, which were 80 % idle. That gives
+  1 217 DSPs, 79 % of the LUTs and 479 cycles per image, **1.92×** the latency point.
+  An all-DSP version with B = 3 closed timing at 93 % of the DSPs but reached only about
+  1.5×. The CNN gains less than the DNN because its latency design already used 72 % of
+  the DSPs.
 
-B = 4 at the latency point's parallelism is not a real design: it would need 4× the
-multiply DSPs. The `*_tp` points are sized to fit the 1 248 DSPs of the XCK26 by
-narrowing the layers that had slack: the last layers use 2 output lanes instead of 10
-(CNN fc2 used to be busy 0.4 % of the time on 80 DSPs), DNN fc2 uses 8 instead of 16, and
-the CNN convolutions are narrower per lane. Their synthesis results, and the rebalanced
-CNN point, are pending.
+**Results** (XSim bit-exact vs `golden.py`; Vivado post-route at 200 MHz):
+
+| Design | B | Cycles/image | Throughput | vs latency point | Energy/image (est.) |
+|---|---|---|---|---|---|
+| DNN latency point | 1 | 402 | 497 k img/s | 1× | 3.7 µJ |
+| **DNN throughput point** | 3 | 146 | **1.37 M img/s** | **2.75×** | **2.2 µJ** |
+| CNN latency point | 1 | 918 | 218 k img/s | 1× | 9.8 µJ |
+| **CNN throughput point** | 4 | 479 | **418 k img/s** | **1.92×** | 11.1 µJ |
+
+Simulation-only steps along the way, at the latency point's parallelism: B = 2 reached
+205 / 466 cycles per image (DNN / CNN), and B = 4 reached 109 / 241. Neither fits the
+chip; they show that lanes scale almost linearly when the resources are there.
 
 ---
 
@@ -931,12 +969,12 @@ Each benchmark accepts `--out`, so any of them can be wrapped in
   Administrator terminal on Windows), with the key metric added to each row.
 * [x] **Vivado synthesis for XCK26:** each packed product maps to one DSP48E2 and the
   chunk sums map to the DSP cascade ([§4.10](#410-vivado-implementation-results)).
-* [ ] **Close timing at 200 MHz:** pipeline the 8-DSP cascade inside `dot_packed`
-  (systolic chain with skewed inputs) and, if needed, the 144-term conv2 adder tree.
-* [ ] **Requantize with one DSP per lane** instead of three (exact, since every
+* [x] **Close timing at 200 MHz:** systolic DSP cascade, pipelined conv2 adder tree and
+  argmax; all four design points meet 200 MHz post-route.
+* [x] **Requantize with one DSP per lane** instead of three (exact, since every
   accumulator is below 2^24).
-* [ ] **Throughput design point:** process several images in lockstep so each weight
-  read serves all of them, sized to the KV260's DSPs.
+* [x] **Throughput design points:** image lanes (DNN B=3, CNN B=4 with LUT multipliers),
+  2.75× and 1.92× the latency points.
 * [ ] **KV260 deployment:** AXI4-Lite registers (start, num_images, counters) plus an
   AXI4-Stream image input and result output, connected to an AXI DMA, driven from PYNQ
   on the Kria Ubuntu image. Then measure on-board latency and power.

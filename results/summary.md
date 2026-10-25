@@ -14,7 +14,8 @@ CPU: AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD  |  GPU: NVIDIA GeForce R
 | PyTorch FP32 GPU | 832 | 0.0x | 0.0x | 0.2x | 6,149 k | 19.5x |
 | CUDA INT8 naive kernels | 116 | 0.2x | 0.1x | 1.5x | 503 k | 1.6x |
 | CUDA INT8 optimized (best kernel + CUDA Graph) | 31.0 | 0.9x | 0.4x | 5.4x | 24,289 k | 76.9x |
-| FPGA KV260 (this design) | 3.3 | 8.2x | 4.0x | 51.2x | 498 k | 1.6x |
+| FPGA KV260, latency point (B=1) | 3.4 | 7.8x | 3.9x | 49.1x | 497 k | 1.6x |
+| FPGA KV260, throughput point (image lanes) | 4.2 | 6.3x | 3.1x | 39.8x | 1,368 k | 4.3x |
 
 ## CNN
 
@@ -27,7 +28,8 @@ CPU: AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD  |  GPU: NVIDIA GeForce R
 | PyTorch FP32 GPU | 1,740 | 1.3x | 0.2x | 0.5x | 406 k | 17.4x |
 | CUDA INT8 naive kernels | 271 | 8.3x | 1.2x | 3.0x | 167 k | 7.1x |
 | CUDA INT8 optimized (best kernel + CUDA Graph) | 25.0 | 89.9x | 12.7x | 32.7x | 3,952 k | 168.8x |
-| FPGA KV260 (this design) | 7.1 | 316.6x | 44.7x | 115.1x | 218 k | 9.3x |
+| FPGA KV260, latency point (B=1) | 7.3 | 308.2x | 43.5x | 112.0x | 218 k | 9.3x |
+| FPGA KV260, throughput point (image lanes) | 17.6 | 127.7x | 18.0x | 46.4x | 418 k | 17.8x |
 
 ## CUDA optimization ladder (batch from gpu/bench)
 

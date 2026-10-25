@@ -13,6 +13,7 @@ Prints markdown and writes results/summary.md.
 
 import argparse
 import csv
+import glob
 import os
 import re
 
@@ -27,10 +28,13 @@ def read_csv(*parts):
         return list(csv.DictReader(f))
 
 
-def fpga(model, mhz):
-    path = os.path.join(HERE, "fpga", f"sim_{model}_32img.txt")
-    if not os.path.exists(path):
+def fpga(design, mhz):
+    """Cycle counts of an FPGA design point from its stall-free simulation log."""
+    logs = sorted(p for p in glob.glob(os.path.join(HERE, "fpga", f"sim_{design}_*img.txt"))
+                  if re.fullmatch(rf"sim_{design}_\d+img\.txt", os.path.basename(p)))
+    if not logs:
         return None
+    path = logs[0]
     txt = open(path).read()
     lat = int(re.search(r"latency \(1st image\) : (\d+) cycles", txt).group(1))
     cpi = float(re.search(r"throughput\s+: ([\d.]+) cycles/image", txt).group(1))
@@ -86,6 +90,7 @@ def main():
 
     for model in ("dnn", "cnn"):
         f = fpga(model, args.fpga_mhz)
+        ft = fpga(f"{model}_tp", args.fpga_mhz)
         entries = [
             ("CPU INT8 naive, 1 thread", lat(cpu, model=model, impl="naive"), thr(cpu, model=model, impl="naive")),
             ("CPU INT8 optimized (SIMD, best thread count)", lat(cpu, model=model, impl="optimized"),
@@ -98,7 +103,9 @@ def main():
              thr(sweep, model=model, config="naive")),
             ("CUDA INT8 optimized (best kernel + CUDA Graph)", lat(sweep, model=model),
              thr(sweep, model=model)),
-            ("FPGA KV260 (this design)", f["lat_us"] if f else None, f["ips"] if f else None),
+            ("FPGA KV260, latency point (B=1)", f["lat_us"] if f else None, f["ips"] if f else None),
+            ("FPGA KV260, throughput point (image lanes)", ft["lat_us"] if ft else None,
+             ft["ips"] if ft else None),
         ]
         base_naive = entries[0][1]
         base_opt = entries[1][1]

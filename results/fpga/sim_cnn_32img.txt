@@ -1,11 +1,11 @@
 ------------------------------------------------------------
-cnn_top: 32 images, 0 mismatches (bit-exact vs golden.py)
-cycles total        : 29322
-latency (1st image) : 1422 cycles = 7.11 us @ 200 MHz
-throughput          : 916.3 cycles/image = 218266 images/s @ 200 MHz
-layer 0: busy 29322 cycles, MAC issue 25088 cycles (85.6% utilisation)
-layer 1: busy 29322 cycles, MAC issue 25088 cycles (85.6% utilisation)
-layer 2: busy 12832 cycles, MAC issue 12544 cycles (42.8% utilisation)
-layer 3: busy 320 cycles, MAC issue 128 cycles (0.4% utilisation)
+cnn_top B=1: 32 images, 0 mismatches (bit-exact vs golden.py)
+cycles total        : 29361
+latency (1st image) : 1461 cycles = 7.30 us @ 200 MHz
+throughput          : 917.5 cycles/image = 217976 images/s @ 200 MHz
+layer 0: busy 29361 cycles, MAC issue 25088 cycles (85.4% utilisation)
+layer 1: busy 29361 cycles, MAC issue 25088 cycles (85.4% utilisation)
+layer 2: busy 13120 cycles, MAC issue 12544 cycles (42.7% utilisation)
+layer 3: busy 608 cycles, MAC issue 128 cycles (0.4% utilisation)
 ------------------------------------------------------------
 PASSED
