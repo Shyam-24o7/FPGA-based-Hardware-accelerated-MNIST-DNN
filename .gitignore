@@ -45,3 +45,7 @@ baselines/cpu_int8/build/
 # Verilator builds
 fpga/sim/build_*/
 fpga/sim/build_*.log
+
+# Vivado implementation runs (fpga/syn/build.tcl)
+fpga/syn/out/
+clockInfo.txt
